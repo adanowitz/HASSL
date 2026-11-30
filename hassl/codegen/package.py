@@ -67,9 +67,12 @@ def _pkg_slug(outdir: str) -> str:
     return s or "pkg"
 
 def _proxy_entity(sync_name: str, prop: str) -> str:
-    return (f"input_boolean.hassl_{_safe(sync_name)}_onoff" if prop == "onoff"
-            else f"input_number.hassl_{_safe(sync_name)}_{prop}" if PROP_CONFIG.get(prop,{}).get("proxy",{}).get("type")=="input_number"
-            else f"input_text.hassl_{_safe(sync_name)}_{prop}")
+    proxy_type = PROP_CONFIG.get(prop, {}).get("proxy", {}).get("type")
+    if prop == "onoff" or proxy_type == "input_boolean":
+        return f"input_boolean.hassl_{_safe(sync_name)}_{prop}"
+    if proxy_type == "input_number":
+        return f"input_number.hassl_{_safe(sync_name)}_{prop}"
+    return f"input_text.hassl_{_safe(sync_name)}_{prop}"
 
 def _context_entity(entity: str, prop: str = None) -> str:
     if prop and prop != "onoff":
@@ -643,6 +646,10 @@ def emit_package(ir: IRProgram, outdir: str):
                                        "states('input_text.hassl_ctx_' ~ trigger.entity_id|replace('.','_')) }}"
                                    )
                                    })
+                conditions.append({
+                    "condition": "template",
+                    "value_template": "{{ trigger.from_state.state != 'unavailable' }}",
+                })
                 actions = [{
                     "choose": [
                         {"conditions": [{"condition":"template","value_template":"{{ trigger.to_state.state == 'on' }}"}],
@@ -667,6 +674,10 @@ def emit_package(ir: IRProgram, outdir: str):
                         "{{ trigger.to_state.context.parent_id != "
                         "states('input_text.hassl_ctx_' ~ trigger.entity_id|replace('.', '_') ~ '" + suffix + "')  }}"
                     )
+                })
+                conditions.append({
+                    "condition": "template",
+                    "value_template": "{{ trigger.from_state.state != 'unavailable' }}",
                 })
                 
                 ptype = PROP_CONFIG.get(prop, {}).get("proxy", {}).get("type")
@@ -706,6 +717,80 @@ def emit_package(ir: IRProgram, outdir: str):
                     "condition": conditions,
                     "action": actions
                 })
+
+    # ---------- Recovery automations ----------
+    # A device commonly restores its last cached state when it becomes available.
+    # Treating that state as a fresh upstream change can overwrite the proxy and
+    # fan the stale value out to every other member.  Instead, restore all current
+    # proxy values to only the recovering member.  Non-onoff properties run first
+    # because some of their services turn a device on; onoff is deliberately last.
+    for s in ir.syncs:
+        props = [p.name for p in s.properties]
+        if "onoff" not in props:
+            continue
+
+        triggers = [
+            {"platform": "state", "entity_id": m, "from": "unavailable"}
+            for m in s.members
+        ]
+        member_choices = []
+        invert_set = set(getattr(s, "invert", []) or [])
+
+        for m in s.members:
+            sequence = []
+            for prop in (p for p in props if p != "onoff"):
+                proxy_e = _proxy_entity(s.name, prop)
+                if prop == "mute":
+                    value = "{{ states('%s') == 'on' }}" % proxy_e
+                else:
+                    value = "{{ states('%s') }}" % proxy_e
+                sequence.append({
+                    "service": "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_{prop}_set",
+                    "data": {"value": value},
+                })
+
+            dom = _domain(m)
+            inv = m in invert_set
+            proxy_e = _proxy_entity(s.name, "onoff")
+            writer = "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_onoff_set"
+            sequence.append({
+                "choose": [
+                    {
+                        "conditions": [{"condition": "state", "entity_id": proxy_e, "state": "on"}],
+                        "sequence": [
+                            {"service": writer},
+                            {"service": _turn_service(dom, not inv), "target": {"entity_id": m}},
+                        ],
+                    },
+                    {
+                        "conditions": [{"condition": "state", "entity_id": proxy_e, "state": "off"}],
+                        "sequence": [
+                            {"service": writer},
+                            {"service": _turn_service(dom, inv), "target": {"entity_id": m}},
+                        ],
+                    },
+                ]
+            })
+            member_choices.append({
+                "conditions": [{
+                    "condition": "template",
+                    "value_template": "{{ trigger.entity_id == '%s' }}" % m,
+                }],
+                "sequence": sequence,
+            })
+
+        if triggers:
+            automations.append({
+                "alias": f"HASSL sync {s.name} recover",
+                "mode": "queued",
+                "max": 10,
+                "trigger": triggers,
+                "condition": [{
+                    "condition": "template",
+                    "value_template": "{{ trigger.to_state.state not in ['unknown', 'unavailable'] }}",
+                }],
+                "action": [{"choose": member_choices}],
+            })
 
     # ---------- Downstream automations ----------
     for s in ir.syncs:

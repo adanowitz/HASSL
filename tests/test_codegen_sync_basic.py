@@ -51,3 +51,95 @@ def test_sync_onoff_ignores_unknown_and_unavailable_states(tmp_path: Path):
     assert choices[1]["conditions"][0]["value_template"] == (
         "{{ trigger.to_state.state == 'off' }}"
     )
+
+    assert upstream["condition"][-1]["value_template"] == (
+        "{{ trigger.from_state.state != 'unavailable' }}"
+    )
+
+    recovery = next(
+        automation
+        for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync front_lights recover"
+    )
+    assert recovery["trigger"] == [
+        {"platform": "state", "entity_id": "light.front_left", "from": "unavailable"},
+        {"platform": "state", "entity_id": "light.front_right", "from": "unavailable"},
+    ]
+    assert recovery["condition"] == [{
+        "condition": "template",
+        "value_template": "{{ trigger.to_state.state not in ['unknown', 'unavailable'] }}",
+    }]
+
+    left_recovery = recovery["action"][0]["choose"][0]
+    assert left_recovery["conditions"][0]["value_template"] == (
+        "{{ trigger.entity_id == 'light.front_left' }}"
+    )
+    state_choices = left_recovery["sequence"][-1]["choose"]
+    assert state_choices[0]["conditions"] == [{
+        "condition": "state",
+        "entity_id": "input_boolean.hassl_front_lights_onoff",
+        "state": "on",
+    }]
+    assert state_choices[0]["sequence"][-1] == {
+        "service": "light.turn_on",
+        "target": {"entity_id": "light.front_left"},
+    }
+    assert state_choices[1]["sequence"][-1] == {
+        "service": "light.turn_off",
+        "target": {"entity_id": "light.front_left"},
+    }
+
+
+def test_sync_recovery_reapplies_attributes_before_onoff(tmp_path: Path):
+    src = '''
+    alias a = light.front_left
+    alias b = light.front_right
+    sync dimmer [a, b] as front_lights
+    '''
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    sync_data = yaml.safe_load((outdir / "sync_out_front_lights.yaml").read_text())
+    recovery = next(
+        automation
+        for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync front_lights recover"
+    )
+    sequence = recovery["action"][0]["choose"][0]["sequence"]
+
+    assert sequence[0] == {
+        "service": "script.hassl_write_sync_front_lights_light_front_left_brightness_set",
+        "data": {"value": "{{ states('input_number.hassl_front_lights_brightness') }}"},
+    }
+    assert "choose" in sequence[-1]
+
+    brightness_upstream = next(
+        automation
+        for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync front_lights upstream brightness"
+    )
+    assert brightness_upstream["condition"][-1]["value_template"] == (
+        "{{ trigger.from_state.state != 'unavailable' }}"
+    )
+
+
+def test_sync_recovery_honors_inversion(tmp_path: Path):
+    src = '''
+    alias a = light.front_left
+    alias b = light.front_right
+    sync onoff [a, b] as front_lights { invert: b }
+    '''
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    sync_data = yaml.safe_load((outdir / "sync_out_front_lights.yaml").read_text())
+    recovery = next(
+        automation
+        for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync front_lights recover"
+    )
+    right_recovery = recovery["action"][0]["choose"][1]
+    state_choices = right_recovery["sequence"][-1]["choose"]
+
+    assert state_choices[0]["sequence"][-1]["service"] == "light.turn_off"
+    assert state_choices[1]["sequence"][-1]["service"] == "light.turn_on"

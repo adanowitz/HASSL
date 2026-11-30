@@ -189,6 +189,7 @@ sync dimmer [light.desk, light.strip] as office_sync { invert: light.strip }
 - Emit helpers (`input_boolean/input_number/input_text`) as proxies.
 - **Upstream** changes (device → proxy) only write when **not** originated by HASSL (context guard).
 - **Downstream** changes (proxy → device) use stamped writer scripts to prevent loops.
+- A member recovering from `unavailable` is restored from the current proxy values; its cached recovery state never becomes a new upstream change.
 - Supports `brightness`, `color_temp`, `kelvin`, `hs_color`, `percentage`, `preset_mode`, `volume`, `mute`.
 - `kelvin` emits **dual data** (`kelvin` + computed `color_temp`) for compatibility.
 
