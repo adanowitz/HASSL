@@ -54,3 +54,84 @@ def test_template_rule_instantiates_and_gates(tmp_path):
         and a.get("target", {}).get("entity_id") == "light.kitchen_main"
         for a in actions
     ), "Expected action to turn on 'light.kitchen_main'"
+
+
+def test_light_on_merges_brightness_and_kelvin_into_one_service_call(tmp_path):
+    src = """
+    alias light = light.bedroom
+    alias motion = binary_sensor.bedroom_motion
+
+    rule motion_light:
+      if (motion) then
+        light = on;
+        light.brightness = 255;
+        light.kelvin = 2700
+    """
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    rule_file = outdir / "rules_bundled_out.yaml"
+    automation = yaml.safe_load(rule_file.read_text())["automation"][0]
+    light_calls = [
+        action for action in automation["action"]
+        if action.get("service") in ("homeassistant.turn_on", "light.turn_on")
+    ]
+
+    assert light_calls == [{
+        "service": "light.turn_on",
+        "target": {"entity_id": "light.bedroom"},
+        "data": {"brightness": 255, "color_temp_kelvin": 2700},
+    }]
+
+
+def test_adjacent_light_attributes_merge_without_explicit_on(tmp_path):
+    src = """
+    alias stands = light.bedroom_stands
+    alias motion = binary_sensor.bedroom_motion
+
+    rule motion_light:
+      if (motion) then
+        stands.brightness = 255;
+        stands.kelvin = 2700
+    """
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    automation = yaml.safe_load(
+        (outdir / "rules_bundled_out.yaml").read_text()
+    )["automation"][0]
+    light_calls = [
+        action for action in automation["action"]
+        if action.get("service") == "light.turn_on"
+    ]
+    assert light_calls == [{
+        "service": "light.turn_on",
+        "target": {"entity_id": "light.bedroom_stands"},
+        "data": {"brightness": 255, "color_temp_kelvin": 2700},
+    }]
+
+
+def test_wait_handles_condition_already_true_and_requires_full_duration(tmp_path):
+    src = """
+    alias light = light.bedroom
+    alias motion = binary_sensor.bedroom_motion
+
+    rule timeout:
+      if (light == on) then wait (!motion for 10m) light = off
+    """
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    automation = yaml.safe_load(
+        (outdir / "rules_bundled_out.yaml").read_text()
+    )["automation"][0]
+    repeat = automation["action"][0]["repeat"]
+    assert repeat["sequence"][0]["wait_template"] == (
+        "{{ (not (is_state('binary_sensor.bedroom_motion','on'))) }}"
+    )
+    assert repeat["sequence"][1]["timeout"] == "00:10:00"
+    assert repeat["sequence"][1]["continue_on_timeout"] is True
+    assert repeat["until"] == [{
+        "condition": "template",
+        "value_template": "{{ not wait.completed }}",
+    }]

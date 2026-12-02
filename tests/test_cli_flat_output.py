@@ -43,6 +43,48 @@ alias decorations = switch.decorations
     assert all(path.suffix == ".yaml" for path in output.iterdir())
 
 
+def test_whole_home_build_keeps_room_aliases_isolated(tmp_path: Path, monkeypatch):
+    source = tmp_path / "home"
+    addie = source / "addie"
+    wesley = source / "wesley"
+    addie.mkdir(parents=True)
+    wesley.mkdir(parents=True)
+    (addie / "room.hassl").write_text(
+        """
+package home.addie
+alias motion = binary_sensor.addie_motion
+alias light = light.addie_lamp
+rule addie_motion:
+  if (motion) then light = on
+"""
+    )
+    (wesley / "room.hassl").write_text(
+        """
+package home.wesley
+alias motion = binary_sensor.wesley_motion
+alias light = light.wesley_lamp
+rule wesley_motion:
+  if (motion) then light = on
+"""
+    )
+    output = tmp_path / "packages"
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["hasslc", str(source), "-o", str(output), "--module-root", str(tmp_path)],
+    )
+    cli.main()
+
+    addie_rules = (output / "rules_bundled_home_addie.yaml").read_text()
+    wesley_rules = (output / "rules_bundled_home_wesley.yaml").read_text()
+    assert "binary_sensor.addie_motion" in addie_rules
+    assert "light.addie_lamp" in addie_rules
+    assert "wesley" not in addie_rules
+    assert "binary_sensor.wesley_motion" in wesley_rules
+    assert "light.wesley_lamp" in wesley_rules
+    assert "addie" not in wesley_rules
+
+
 def test_autoloaded_common_schedule_is_referenced_but_not_embedded(
     tmp_path: Path, monkeypatch
 ):

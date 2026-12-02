@@ -1,6 +1,6 @@
 from typing import Dict, List, Iterable, Any, Tuple, Optional
 import copy
-import os, re
+import os, re, sys
 from dataclasses import dataclass, field
 from ..semantics.analyzer import IRProgram, IRSync
 from .yaml_emit import _dump_yaml, ensure_dir
@@ -15,18 +15,17 @@ PROP_CONFIG = {
         "upstream": {"attr": "brightness"},
         "service": {"domain": "light", "service": "light.turn_on", "data_key": "brightness"}
     },
-    "color_temp": {
-        "proxy": {"type": "input_number", "min": 150, "max": 500, "step": 1},
-        "upstream": {"attr": "color_temp"},
-        "service": {"domain": "light", "service": "light.turn_on", "data_key": "color_temp"}
+    "color_temp_kelvin": {
+        "proxy": {"type": "input_number", "min": 2000, "max": 6500, "step": 50},
+        "upstream": {"attr": "color_temp_kelvin"},
+        "service": {"domain": "light", "service": "light.turn_on", "data_key": "color_temp_kelvin"}
     },
     "kelvin": {
         # Typical usable range; adjust if your bulbs differ (e.g., 2000–6500K)
         "proxy": {"type": "input_number", "min": 2000, "max": 6500, "step": 50},
         # Newer HA exposes color_temp_kelvin; we prefer that for upstream reads
         "upstream": {"attr": "color_temp_kelvin"},
-        # Downstream: HA light.turn_on supports 'kelvin' directly
-        "service": {"domain": "light", "service": "light.turn_on", "data_key": "kelvin"}
+        "service": {"domain": "light", "service": "light.turn_on", "data_key": "color_temp_kelvin"}
     },
     "hs_color": {
         "proxy": {"type": "input_text"},
@@ -541,6 +540,12 @@ def emit_package(ir: IRProgram, outdir: str):
                 "unique_id": eid_name,
                 "state": "{{ is_state('binary_sensor.hassl_" + hid + "_not_holiday', 'off') }}"
             })
+            print(
+                f"[hasslc] WARNING: holiday set '{hid}' requires a Home Assistant "
+                f"Workday entity named binary_sensor.hassl_{hid}_not_holiday; "
+                "holiday-only schedules remain inactive until it exists",
+                file=sys.stderr,
+            )
 
     # ---------- Context helpers for entities & per-prop contexts ----------
     sync_entities = set(); entity_props = {}
@@ -560,6 +565,12 @@ def emit_package(ir: IRProgram, outdir: str):
 
     # ---------- Proxies ----------
     for s in ir.syncs:
+        prop_names = {p.name for p in s.properties}
+        if {"color_temp_kelvin", "hs_color"} <= prop_names:
+            helpers["input_text"][f"hassl_{_safe(s.name)}_color_mode"] = {
+                "name": f"HASSL Proxy {s.name} color mode",
+                "max": 32,
+            }
         for p in s.properties:
             cfg = PROP_CONFIG.get(p.name, {})
             proxy = cfg.get("proxy", {"type":"input_number","min":0,"max":255,"step":1})
@@ -581,6 +592,7 @@ def emit_package(ir: IRProgram, outdir: str):
         if not getattr(s, "members", None):
             continue
 
+        invert_set = set(getattr(s, "invert", []) or [])
         for p in s.properties:
             prop = getattr(p, "name", None) or (p.get("name") if isinstance(p, dict) else None)
             if not prop:
@@ -599,15 +611,42 @@ def emit_package(ir: IRProgram, outdir: str):
                     }
                 }]
 
-                # Step 2: for non-onoff, forward the value to the actual device
-                if prop == "hs_color":
+                # Step 2: perform the write inside the context-stamping script so
+                # the resulting state event has this script as its parent.
+                if prop == "onoff":
+                    inv = m in invert_set
+                    seq.append({
+                        "choose": [
+                            {
+                                "conditions": [{
+                                    "condition": "template",
+                                    "value_template": "{{ target_state == 'on' }}",
+                                }],
+                                "sequence": [{
+                                    "service": _turn_service(dom, not inv),
+                                    "target": {"entity_id": m},
+                                }],
+                            },
+                            {
+                                "conditions": [{
+                                    "condition": "template",
+                                    "value_template": "{{ target_state == 'off' }}",
+                                }],
+                                "sequence": [{
+                                    "service": _turn_service(dom, inv),
+                                    "target": {"entity_id": m},
+                                }],
+                            },
+                        ]
+                    })
+                elif prop == "hs_color":
                     # value is a JSON string; HA expects a list
                     seq.append({
                         "service": "light.turn_on",
                         "target": {"entity_id": m},
                         "data": { "hs_color": "{{ value | from_json }}" }
                     })
-                elif prop != "onoff":
+                else:
                     svc = PROP_CONFIG.get(prop, {}).get("service", {})
                     service = svc.get("service", f"{dom}.turn_on")
                     data_key = svc.get("data_key", prop)
@@ -620,7 +659,7 @@ def emit_package(ir: IRProgram, outdir: str):
                 # actually register the script
                 scripts["script"][script_key] = {
                     "alias": f"HASSL write (sync {s.name} → {m} {prop})",
-                    "mode": "single",
+                    "mode": "restart",
                     "sequence": seq
                 }
 
@@ -679,6 +718,23 @@ def emit_package(ir: IRProgram, outdir: str):
                     "condition": "template",
                     "value_template": "{{ trigger.from_state.state != 'unavailable' }}",
                 })
+                if prop == "color_temp_kelvin":
+                    conditions.append({
+                        "condition": "template",
+                        "value_template": (
+                            "{{ trigger.to_state.attributes.get('color_mode') == 'color_temp' "
+                            "and state_attr(trigger.entity_id, 'color_temp_kelvin') is not none }}"
+                        ),
+                    })
+                elif prop == "hs_color":
+                    conditions.append({
+                        "condition": "template",
+                        "value_template": (
+                            "{{ trigger.to_state.attributes.get('color_mode') in "
+                            "['hs', 'xy', 'rgb', 'rgbw', 'rgbww'] "
+                            "and state_attr(trigger.entity_id, 'hs_color') is not none }}"
+                        ),
+                    })
                 
                 ptype = PROP_CONFIG.get(prop, {}).get("proxy", {}).get("type")
                 if ptype == "input_text":
@@ -708,6 +764,16 @@ def emit_package(ir: IRProgram, outdir: str):
                     actions = [{"service": "input_text.set_value", "data": {"entity_id": proxy_e, "value": f"{{{{ state_attr(trigger.entity_id, '{attr}') | to_json }}}}"}}]
                 else:
                     actions = [{"service": "input_number.set_value", "data": {"entity_id": proxy_e, "value": f"{{{{ state_attr(trigger.entity_id, '{attr}') }}}}"}}]
+
+                if prop in ("color_temp_kelvin", "hs_color"):
+                    mode = "color_temp" if prop == "color_temp_kelvin" else "hs"
+                    actions.insert(0, {
+                        "service": "input_text.set_value",
+                        "data": {
+                            "entity_id": f"input_text.hassl_{_safe(s.name)}_color_mode",
+                            "value": mode,
+                        },
+                    })
                     
             if triggers:
                 automations.append({
@@ -734,8 +800,6 @@ def emit_package(ir: IRProgram, outdir: str):
             for m in s.members
         ]
         member_choices = []
-        invert_set = set(getattr(s, "invert", []) or [])
-
         for m in s.members:
             sequence = []
             for prop in (p for p in props if p != "onoff"):
@@ -744,32 +808,30 @@ def emit_package(ir: IRProgram, outdir: str):
                     value = "{{ states('%s') == 'on' }}" % proxy_e
                 else:
                     value = "{{ states('%s') }}" % proxy_e
-                sequence.append({
+                writer_call = {
                     "service": "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_{prop}_set",
                     "data": {"value": value},
-                })
+                }
+                if prop in ("color_temp_kelvin", "hs_color"):
+                    expected_mode = "color_temp" if prop == "color_temp_kelvin" else "hs"
+                    sequence.append({
+                        "choose": [{
+                            "conditions": [{
+                                "condition": "state",
+                                "entity_id": f"input_text.hassl_{_safe(s.name)}_color_mode",
+                                "state": expected_mode,
+                            }],
+                            "sequence": [writer_call],
+                        }]
+                    })
+                else:
+                    sequence.append(writer_call)
 
-            dom = _domain(m)
-            inv = m in invert_set
             proxy_e = _proxy_entity(s.name, "onoff")
             writer = "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_onoff_set"
             sequence.append({
-                "choose": [
-                    {
-                        "conditions": [{"condition": "state", "entity_id": proxy_e, "state": "on"}],
-                        "sequence": [
-                            {"service": writer},
-                            {"service": _turn_service(dom, not inv), "target": {"entity_id": m}},
-                        ],
-                    },
-                    {
-                        "conditions": [{"condition": "state", "entity_id": proxy_e, "state": "off"}],
-                        "sequence": [
-                            {"service": writer},
-                            {"service": _turn_service(dom, inv), "target": {"entity_id": m}},
-                        ],
-                    },
-                ]
+                "service": writer,
+                "data": {"target_state": "{{ states('%s') }}" % proxy_e},
             })
             member_choices.append({
                 "conditions": [{
@@ -782,8 +844,7 @@ def emit_package(ir: IRProgram, outdir: str):
         if triggers:
             automations.append({
                 "alias": f"HASSL sync {s.name} recover",
-                "mode": "queued",
-                "max": 10,
+                "mode": "restart",
                 "trigger": triggers,
                 "condition": [{
                     "condition": "template",
@@ -794,44 +855,24 @@ def emit_package(ir: IRProgram, outdir: str):
 
     # ---------- Downstream automations ----------
     for s in ir.syncs:
-        invert_set = set(getattr(s, "invert", []) or [])
         for p in s.properties:
             prop = p.name
             if prop == "onoff":
                 trigger = [{"platform":"state","entity_id": f"input_boolean.hassl_{_safe(s.name)}_onoff"}]
                 actions = []
                 for m in s.members:
-                    dom = _domain(m)
-                    cond_tpl = "{{ is_state('%s','on') != is_state('%s','on') }}" % (f"input_boolean.hassl_{_safe(s.name)}_onoff", m)
-                    # flip target services if this member is inverted
-                    inv = (m in invert_set)
-                    service_on  = _turn_service(dom, not inv)  # proxy ON -> turn_on unless inverted
-                    service_off = _turn_service(dom, inv)      # proxy OFF -> turn_off unless inverted
                     actions.append({
-                        "choose":[
-                            {
-                                "conditions":[
-                                    {"condition":"template","value_template":cond_tpl},
-                                    {"condition":"state","entity_id": f"input_boolean.hassl_{_safe(s.name)}_onoff","state":"on"}
-                                ],
-                                "sequence":[
-                                    {"service":"script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_onoff_set"},
-                                    {"service": service_on, "target":{"entity_id": m}}
-                                ]
-                            },
-                            {
-                                "conditions":[
-                                    {"condition":"template","value_template":cond_tpl},
-                                    {"condition":"state","entity_id": f"input_boolean.hassl_{_safe(s.name)}_onoff","state":"off"}
-                                ],
-                                "sequence":[
-                                    {"service":"script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_onoff_set"},
-                                    {"service": service_off, "target":{"entity_id": m}}
-                                ]
-                            }
-                        ]
+                        "service": "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_onoff_set",
+                        "data": {
+                            "target_state": "{{ states('input_boolean.hassl_%s_onoff') }}" % _safe(s.name),
+                        },
                     })
-                automations.append({"alias": f"HASSL sync {s.name} downstream onoff","mode":"queued","max":10,"trigger": trigger,"action": actions})
+                automations.append({
+                    "alias": f"HASSL sync {s.name} downstream onoff",
+                    "mode": "restart",
+                    "trigger": trigger,
+                    "action": actions,
+                })
             else:
                 ptype = PROP_CONFIG.get(prop, {}).get("proxy", {}).get("type")
                 if ptype == "input_text":
@@ -872,7 +913,20 @@ def emit_package(ir: IRProgram, outdir: str):
                             }
                         ]
                     })
-                automations.append({"alias": f"HASSL sync {s.name} downstream {prop}","mode":"queued","max":10,"trigger": trigger,"action": actions})
+                downstream = {
+                    "alias": f"HASSL sync {s.name} downstream {prop}",
+                    "mode": "restart",
+                    "trigger": trigger,
+                    "action": actions,
+                }
+                if prop in ("color_temp_kelvin", "hs_color"):
+                    expected_mode = "color_temp" if prop == "color_temp_kelvin" else "hs"
+                    downstream["condition"] = [{
+                        "condition": "state",
+                        "entity_id": f"input_text.hassl_{_safe(s.name)}_color_mode",
+                        "state": expected_mode,
+                    }]
+                automations.append(downstream)
 
     # ---------- New schedule windows (emit input_boolean + minute/sun maintenance automation) ----------
     # IR provides schedules_windows: { name: [ {start,end,day_selector,period,holiday_*} ] }
@@ -1025,32 +1079,38 @@ def emit_package(ir: IRProgram, outdir: str):
 
     # ---------- Write YAML ----------
     # helpers & scripts
-    _dump_yaml(os.path.join(outdir, f"helpers_{pkg}.yaml"), helpers, ensure_sections=True)
-    _dump_yaml(os.path.join(outdir, f"scripts_{pkg}.yaml"), scripts)
+    _dump_yaml(os.path.join(outdir, f"helpers_{pkg}.yaml"), helpers, merge=False, ensure_sections=True)
+    _dump_yaml(os.path.join(outdir, f"scripts_{pkg}.yaml"), scripts, merge=False)
 
     # schedule helpers (template binary_sensors) once
     if sched_reg.sensors:
         _dump_yaml(
             os.path.join(outdir, f"schedules_{pkg}.yaml"),
-            {"template": [{"binary_sensor": sched_reg.sensors}]}
+            {"template": [{"binary_sensor": sched_reg.sensors}]},
+            merge=False,
         )
 
     # Holidays file: emit only the template sensors; Workday instances are created via UI
     if holiday_tpl_defs:
         hol_doc: Dict[str, Any] = {}
         hol_doc["template"] = [{"binary_sensor": holiday_tpl_defs}]
-        _dump_yaml(os.path.join(outdir, f"holidays_{pkg}.yaml"), hol_doc)
+        _dump_yaml(os.path.join(outdir, f"holidays_{pkg}.yaml"), hol_doc, merge=False)
 
     # automations per sync
     for s in ir.syncs:
         doc = [a for a in automations if a["alias"].startswith(f"HASSL sync {s.name}")]
         if doc:
-            _dump_yaml(os.path.join(outdir, f"sync_{pkg}_{_safe(s.name)}.yaml"), {"automation": doc})
+            _dump_yaml(
+                os.path.join(outdir, f"sync_{pkg}_{_safe(s.name)}.yaml"),
+                {"automation": doc},
+                merge=False,
+            )
 
     # automations per schedule (new windows)
     for sched_name, autos in per_schedule_automations.items():
         if autos:
             _dump_yaml(
                 os.path.join(outdir, f"schedule_{pkg}_{_safe(sched_name)}.yaml"),
-                {"automation": autos}
+                {"automation": autos},
+                merge=False,
             )

@@ -240,7 +240,12 @@ def main():
     for path, prog, pkg in programs:
         print(f"[hasslc] Parsing {path}  (package: {pkg})")
         print("[hasslc] AST:", json.dumps(prog.to_dict(), indent=2))
-        ir = analyze(prog)
+        try:
+            ir = analyze(prog)
+        except (ValueError, KeyError) as exc:
+            raise SystemExit(
+                f"[hasslc] ERROR in {path} (package: {pkg}): {exc}"
+            ) from None
         print("[hasslc] IR:", json.dumps(ir.to_dict(), indent=2))
         all_ir.append((path, pkg, ir))
 

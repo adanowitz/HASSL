@@ -159,20 +159,13 @@ def _schedule_sensor(name: str, pkg: str) -> str:
     return f"binary_sensor.hassl_schedule_{_slug(pkg)}_{_slug(base)}_active"
 
 def _alias_map(ir: dict) -> dict:
+    """Return aliases already resolved for this package by the analyzer.
+
+    Pulling every alias from the global export table lets unrelated packages
+    overwrite common names such as ``light`` and ``motion`` during a whole-home
+    build. Imported aliases are already present in the package IR.
     """
-    Build alias -> entity_id mapping from the current IR and any imported exports.
-    """
-    amap = dict(ir.get("aliases", {}) or {})
-    # Pull in imported public aliases from GLOBAL_EXPORTS
-    for (pkg_name, kind, alias_name), obj in getattr(sem_analyzer, "GLOBAL_EXPORTS", {}).items():
-        if kind != "alias":
-            continue
-        target = getattr(obj, "entity", None)
-        if target is None and isinstance(obj, dict):
-            target = obj.get("entity")
-        if target:
-            amap[str(alias_name)] = str(target)
-    return amap
+    return dict(ir.get("aliases", {}) or {})
 
 def _resolve_name(name: str, aliases: dict) -> str:
     """Return resolved entity_id if 'name' is an alias, else the original string."""
@@ -794,10 +787,33 @@ def generate_rules(ir, outdir, package_slug=None):
                     sched_conds.extend(inline_schedule_conditions)
 
             act_list = []
-            for act in actions:
+            merged_attr_indexes = set()
+            for action_index, act in enumerate(actions):
+                if action_index in merged_attr_indexes:
+                    continue
                 if act["type"] == "assign":
                     eid = _resolve_name(act["target"], aliases)
                     service = "turn_on" if act["state"] == "on" else "turn_off"
+
+                    # A light should receive its initial on-state, brightness, and
+                    # color mode together. Sending a bare turn_on first restores
+                    # the previous mode (often RGB) and separate follow-up calls
+                    # can be delayed or reordered by the integration.
+                    light_data = {}
+                    merged_attrs = []
+                    if act["state"] == "on" and str(eid).startswith("light."):
+                        for next_index in range(action_index + 1, len(actions)):
+                            next_act = actions[next_index]
+                            if next_act.get("type") != "attr_assign":
+                                break
+                            next_eid = _resolve_name(next_act["entity"], aliases)
+                            if next_eid != eid or next_act.get("attr") not in ("brightness", "kelvin"):
+                                break
+                            attr = next_act["attr"]
+                            data_key = "color_temp_kelvin" if attr == "kelvin" else attr
+                            light_data[data_key] = next_act["value"]
+                            merged_attrs.append(next_act)
+                            merged_attr_indexes.add(next_index)
 
                     # stamp parent context so NOT_BY can ignore our own writes
                     _k, _e, _label = _ctx_key_and_entity(eid, None)
@@ -807,43 +823,84 @@ def generate_rules(ir, outdir, package_slug=None):
                         "data": {"entity_id": _e, "value": "{{ this.context.id }}"}
                     })
                     act_list.append(_rule_context_stamp(rname, eid, ctx_inputs))
-                    act_list.append({"service": f"homeassistant.{service}", "target": {"entity_id": eid}})
+                    for merged_attr in merged_attrs:
+                        attr = merged_attr["attr"]
+                        _k, _e, _label = _ctx_key_and_entity(eid, attr)
+                        ctx_inputs[_k] = _label
+                        act_list.append({
+                            "service": "input_text.set_value",
+                            "data": {"entity_id": _e, "value": "{{ this.context.id }}"}
+                        })
+                    if light_data:
+                        act_list.append({
+                            "service": "light.turn_on",
+                            "target": {"entity_id": eid},
+                            "data": light_data,
+                        })
+                    else:
+                        act_list.append({"service": f"homeassistant.{service}", "target": {"entity_id": eid}})
                 elif act["type"] == "attr_assign":
                     eid = _resolve_name(act["entity"], aliases); attr = act["attr"]; val = act["value"]
-                    # stamp parent context (attr-specific)
-                    _k, _e, _label = _ctx_key_and_entity(eid, attr)
-                    ctx_inputs[_k] = _label
-                    act_list.append({
-                        "service": "input_text.set_value",
-                        "data": {"entity_id": _e, "value": "{{ this.context.id }}"}
-                    })
-                    if attr == "brightness":
-                        act_list.append({"service": "light.turn_on", "target": {"entity_id": eid}, "data": {"brightness": val}})
-                    elif attr == "kelvin":
-                        # Prefer native kelvin with a color_temp fallback for older integrations
-                        if isinstance(val, (int, float)):
+                    if attr in ("brightness", "kelvin") and str(eid).startswith("light."):
+                        light_data = {}
+                        merged_attrs = []
+                        for next_index in range(action_index, len(actions)):
+                            next_act = actions[next_index]
+                            if next_act.get("type") != "attr_assign":
+                                break
+                            next_eid = _resolve_name(next_act["entity"], aliases)
+                            if next_eid != eid or next_act.get("attr") not in ("brightness", "kelvin"):
+                                break
+                            next_attr = next_act["attr"]
+                            data_key = "color_temp_kelvin" if next_attr == "kelvin" else next_attr
+                            light_data[data_key] = next_act["value"]
+                            merged_attrs.append(next_act)
+                            if next_index != action_index:
+                                merged_attr_indexes.add(next_index)
+                        for merged_attr in merged_attrs:
+                            _k, _e, _label = _ctx_key_and_entity(eid, merged_attr["attr"])
+                            ctx_inputs[_k] = _label
                             act_list.append({
-                                "service": "light.turn_on",
-                                "target": {"entity_id": eid},
-                                "data": {
-                                    "kelvin": val,
-                                    "color_temp": _kelvin_to_mireds(val)
-                                }
+                                "service": "input_text.set_value",
+                                "data": {"entity_id": _e, "value": "{{ this.context.id }}"}
                             })
-                        else:
-                            act_list.append({
-                                "service": "light.turn_on",
-                                "target": {"entity_id": eid},
-                                "data": {
-                                    "kelvin": val
-                                }
-                            })
+                        act_list.append({
+                            "service": "light.turn_on",
+                            "target": {"entity_id": eid},
+                            "data": light_data,
+                        })
                     else:
+                        # stamp parent context (attr-specific)
+                        _k, _e, _label = _ctx_key_and_entity(eid, attr)
+                        ctx_inputs[_k] = _label
+                        act_list.append({
+                            "service": "input_text.set_value",
+                            "data": {"entity_id": _e, "value": "{{ this.context.id }}"}
+                        })
                         act_list.append({"service": "homeassistant.turn_on", "target": {"entity_id": eid}, "data": {attr: val}})
                 elif act["type"] == "wait":
                     cond_expr = act["condition"].get("expr", act["condition"])
                     vt = _expr_to_template(_resolve_expr_aliases(cond_expr, aliases))
-                    act_list.append({"wait_for_trigger": [{"platform": "template", "value_template": vt, "for": _dur_to_hms(act["for"])}]})
+                    vt_expr = vt.removeprefix("{{").removesuffix("}}").strip()
+                    # Wait-for-trigger misses a condition that became true before
+                    # the wait began. This repeat handles an already-true condition
+                    # and restarts the timer whenever it becomes false.
+                    act_list.append({
+                        "repeat": {
+                            "sequence": [
+                                {"wait_template": vt},
+                                {
+                                    "wait_template": "{{ not (" + vt_expr + ") }}",
+                                    "timeout": _dur_to_hms(act["for"]),
+                                    "continue_on_timeout": True,
+                                },
+                            ],
+                            "until": [{
+                                "condition": "template",
+                                "value_template": "{{ not wait.completed }}",
+                            }],
+                        }
+                    })
                     inner = act["then"]
                     if inner["type"] == "assign":
                         eid = _resolve_name(inner["target"], aliases)

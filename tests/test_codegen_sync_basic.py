@@ -74,20 +74,29 @@ def test_sync_onoff_ignores_unknown_and_unavailable_states(tmp_path: Path):
     assert left_recovery["conditions"][0]["value_template"] == (
         "{{ trigger.entity_id == 'light.front_left' }}"
     )
-    state_choices = left_recovery["sequence"][-1]["choose"]
-    assert state_choices[0]["conditions"] == [{
-        "condition": "state",
-        "entity_id": "input_boolean.hassl_front_lights_onoff",
-        "state": "on",
-    }]
-    assert state_choices[0]["sequence"][-1] == {
-        "service": "light.turn_on",
-        "target": {"entity_id": "light.front_left"},
+    assert recovery["mode"] == "restart"
+    assert left_recovery["sequence"][-1] == {
+        "service": "script.hassl_write_sync_front_lights_light_front_left_onoff_set",
+        "data": {
+            "target_state": "{{ states('input_boolean.hassl_front_lights_onoff') }}",
+        },
     }
-    assert state_choices[1]["sequence"][-1] == {
-        "service": "light.turn_off",
-        "target": {"entity_id": "light.front_left"},
-    }
+
+    downstream = next(
+        automation
+        for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync front_lights downstream onoff"
+    )
+    assert downstream["mode"] == "restart"
+    assert "max" not in downstream
+    assert all(step["service"].startswith("script.") for step in downstream["action"])
+
+    scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
+    writer = scripts["hassl_write_sync_front_lights_light_front_left_onoff_set"]
+    assert writer["mode"] == "restart"
+    choices = writer["sequence"][-1]["choose"]
+    assert choices[0]["sequence"][-1]["service"] == "light.turn_on"
+    assert choices[1]["sequence"][-1]["service"] == "light.turn_off"
 
 
 def test_sync_recovery_reapplies_attributes_before_onoff(tmp_path: Path):
@@ -111,7 +120,12 @@ def test_sync_recovery_reapplies_attributes_before_onoff(tmp_path: Path):
         "service": "script.hassl_write_sync_front_lights_light_front_left_brightness_set",
         "data": {"value": "{{ states('input_number.hassl_front_lights_brightness') }}"},
     }
-    assert "choose" in sequence[-1]
+    assert sequence[-1] == {
+        "service": "script.hassl_write_sync_front_lights_light_front_left_onoff_set",
+        "data": {
+            "target_state": "{{ states('input_boolean.hassl_front_lights_onoff') }}",
+        },
+    }
 
     brightness_upstream = next(
         automation
@@ -139,7 +153,49 @@ def test_sync_recovery_honors_inversion(tmp_path: Path):
         if automation["alias"] == "HASSL sync front_lights recover"
     )
     right_recovery = recovery["action"][0]["choose"][1]
-    state_choices = right_recovery["sequence"][-1]["choose"]
+    assert right_recovery["sequence"][-1]["data"]["target_state"] == (
+        "{{ states('input_boolean.hassl_front_lights_onoff') }}"
+    )
 
+    scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
+    writer = scripts["hassl_write_sync_front_lights_light_front_right_onoff_set"]
+    state_choices = writer["sequence"][-1]["choose"]
     assert state_choices[0]["sequence"][-1]["service"] == "light.turn_off"
     assert state_choices[1]["sequence"][-1]["service"] == "light.turn_on"
+
+
+def test_shared_light_sync_tracks_only_the_active_color_mode(tmp_path: Path):
+    src = '''
+    alias a = light.front_left
+    alias b = light.front_right
+    sync shared [a, b] as front_lights
+    '''
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    helpers = yaml.safe_load((outdir / "helpers_out.yaml").read_text())
+    assert "hassl_front_lights_color_mode" in helpers["input_text"]
+    assert "hassl_front_lights_color_temp_kelvin" in helpers["input_number"]
+    assert "hassl_front_lights_color_temp" not in helpers["input_number"]
+
+    sync_data = yaml.safe_load((outdir / "sync_out_front_lights.yaml").read_text())
+    color_temp = next(
+        automation for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync front_lights upstream color_temp_kelvin"
+    )
+    hs_color = next(
+        automation for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync front_lights upstream hs_color"
+    )
+    assert "color_mode') == 'color_temp'" in color_temp["condition"][-1]["value_template"]
+    assert "['hs', 'xy', 'rgb', 'rgbw', 'rgbww']" in hs_color["condition"][-1]["value_template"]
+    assert color_temp["action"][0]["data"]["value"] == "color_temp"
+    assert hs_color["action"][0]["data"]["value"] == "hs"
+
+    scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
+    temp_writer = scripts[
+        "hassl_write_sync_front_lights_light_front_left_color_temp_kelvin_set"
+    ]
+    assert temp_writer["sequence"][-1]["data"] == {
+        "color_temp_kelvin": "{{ value }}",
+    }

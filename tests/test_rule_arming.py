@@ -48,6 +48,30 @@ def test_arm_when_is_preserved_in_ir():
     }
 
 
+@pytest.mark.parametrize(
+    ("qualifier", "expected"),
+    [
+        ("this", "this"),
+        ("any_hassl", "any_hassl"),
+        ("rule(source_rule)", {"rule": "source_rule"}),
+    ],
+)
+def test_not_by_qualifier_variants_are_preserved(qualifier, expected):
+    source = f"""
+alias light = light.hallway
+
+rule source_rule:
+  if (light == on) then light = off
+
+rule observer:
+  if (light == off) not_by {qualifier} then light = on
+"""
+    sem_analyzer.GLOBAL_EXPORTS = {}
+    rules = analyze(parse_hassl(source)).to_dict()["rules"]
+
+    assert rules[1]["clauses"][0]["condition"]["not_by"] == expected
+
+
 def test_arm_when_requires_named_schedule():
     source = """
 alias light = light.hallway

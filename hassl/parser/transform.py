@@ -275,13 +275,17 @@ class HasslTransformer(Transformer):
         if qual is not None: cond.update(qual)
         return cond
 
-    def qualifier(self, *args):
-        sargs = [str(a) for a in args]
-        if len(sargs) == 1:
-            return {"not_by": sargs[0]}
-        if len(sargs) == 2 and sargs[0] == "rule":
-            return {"not_by": {"rule": sargs[1]}}
-        return {"not_by": "this"}
+    def qualifier_this(self):
+        return "this"
+
+    def qualifier_any_hassl(self):
+        return "any_hassl"
+
+    def qualifier_rule(self, name):
+        return {"rule": str(name)}
+
+    def qualifier(self, source):
+        return {"not_by": source}
 
     def or_(self, left, right):  return {"op": "or", "left": left, "right": right}
     def and_(self, left, right): return {"op": "and", "left": left, "right": right}

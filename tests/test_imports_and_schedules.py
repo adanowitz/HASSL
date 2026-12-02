@@ -56,6 +56,9 @@ schedule wake_hours:
 package home.landing
 import std.shared.*
 
+alias motion = binary_sensor.motion
+alias lux = sensor.lux
+
 rule motion_light:
   schedule use wake_hours;
   if (motion && lux < 50)
@@ -168,6 +171,7 @@ def test_inline_schedule_compiles_inline_conditions(tmp_path: Path):
 package home.landing
 
 alias kitchen = light.kitchen
+alias motion = binary_sensor.motion
     
 rule motion_light:
   schedule
@@ -203,6 +207,8 @@ schedule wake_hours:
     _write(homep, """
 package home.landing
 import std.shared.*
+
+alias motion = binary_sensor.motion
 
 rule motion_light:
   schedule use wake_hours;
@@ -274,6 +280,8 @@ schedule lighting:
     program = parse_hassl(src)
     ir = analyze(program)
     setattr(ir, "package", program.package)
+    assert ir.to_dict()["holidays"]["us_ca"]["country"] == "US"
+    assert ir.to_dict()["holidays"]["us_ca"]["province"] == "CA"
     windows = ir.to_dict()["schedules_windows"]["lighting"]
 
     assert windows[0]["start"] == {
@@ -317,6 +325,7 @@ def test_schedule_use_missing_declaration_raises(tmp_path: Path):
 package home.landing
 
 alias kitchen = light.kitchen
+alias motion = binary_sensor.motion
 
 rule motion_light:
   schedule use wake_hours;

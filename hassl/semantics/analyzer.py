@@ -105,8 +105,8 @@ def _props_for_sync(kind: str, members: List[str]) -> List[IRSyncedProp]:
         return [IRSyncedProp("onoff")]
     if kind == "dimmer":
         base = {"onoff","brightness"}
-        if all("color_temp" in s for s in prop_sets):
-            base.add("color_temp")
+        if all("color_temp_kelvin" in s for s in prop_sets):
+            base.add("color_temp_kelvin")
         return [IRSyncedProp(p) for p in sorted(base)]
     return []
 
@@ -167,9 +167,24 @@ def analyze(prog: Program) -> IRProgram:
         named: Dict[str, Any] = {}
         for a in call_args or []:
             if isinstance(a, dict) and "name" in a:
-                named[str(a["name"])] = a.get("value")
+                arg_name = str(a["name"])
+                if arg_name not in pnames:
+                    raise ValueError(
+                        f"template '{t.name}': unknown argument '{arg_name}'; "
+                        f"expected one of: {', '.join(str(p) for p in pnames)}"
+                    )
+                if arg_name in named:
+                    raise ValueError(
+                        f"template '{t.name}': argument '{arg_name}' was provided more than once"
+                    )
+                named[arg_name] = a.get("value")
             else:
                 pos.append(a)
+        if len(pos) > len(pnames):
+            raise ValueError(
+                f"template '{t.name}': expected at most {len(pnames)} positional "
+                f"arguments, got {len(pos)}"
+            )
         # apply positional
         for i, v in enumerate(pos):
             if i < len(pnames):
@@ -178,6 +193,11 @@ def analyze(prog: Program) -> IRProgram:
         for k, v in named.items():
             if k in pnames:
                 bound[k] = v
+        missing = [name for name in pnames if bound.get(name) is None]
+        if missing:
+            raise ValueError(
+                f"template '{t.name}': missing required argument(s): {', '.join(missing)}"
+            )
         return bound
 
     # Deep substitute param identifiers appearing as bare strings in nested dict/list trees
@@ -269,8 +289,18 @@ def analyze(prog: Program) -> IRProgram:
     for s in getattr(prog, "statements", []) or []:
         if isinstance(s, UseTemplate):
             inst = _instantiate(s)
-            if inst is not None:
-                expanded_statements.append(inst)
+            if inst is None:
+                available = sorted(
+                    name
+                    for templates in templates_by_kind.values()
+                    for name in templates
+                )
+                choices = ", ".join(available) if available else "none"
+                raise ValueError(
+                    f"package '{package_name or '<anonymous>'}': template "
+                    f"'{s.name}' not found; available templates: {choices}"
+                )
+            expanded_statements.append(inst)
             # do not append the UseTemplate node itself
         else:
             expanded_statements.append(s)
@@ -385,10 +415,63 @@ def analyze(prog: Program) -> IRProgram:
     # 3) Merge alias maps: imported first, then local (locals win)
     amap: Dict[str, str] = {**injected_aliases, **local_aliases}
 
+    def _unresolved_alias(name: str, context: str):
+        available = ", ".join(sorted(amap)) if amap else "none"
+        raise ValueError(
+            f"package '{package_name or '<anonymous>'}', {context}: alias "
+            f"'{name}' not found; declare or import it (available aliases: {available})"
+        )
+
+    def _validate_entity_ref(value: Any, context: str):
+        """Reject bare entity references that were not declared as aliases."""
+        if not isinstance(value, str):
+            return
+        if value in ("on", "off"):
+            _unresolved_alias(value, context)
+        if "." not in value and value not in amap:
+            _unresolved_alias(value, context)
+
+    def _validate_expr_entities(node: Any, context: str):
+        """Validate only expression positions that represent entities.
+
+        Right-hand strings may intentionally be event names such as
+        ``short_release`` or vendor-specific gesture names, so they are values
+        rather than alias references.
+        """
+        if isinstance(node, dict) and "op" in node:
+            op = node.get("op")
+            if op in ("and", "or"):
+                _validate_expr_entities(node.get("left"), context)
+                _validate_expr_entities(node.get("right"), context)
+            elif op == "not":
+                _validate_expr_entities(node.get("value"), context)
+            else:
+                _validate_entity_ref(node.get("left"), context)
+        elif isinstance(node, str):
+            _validate_entity_ref(node, context)
+
+    def _validate_action_aliases(action: Any, context: str):
+        if not isinstance(action, dict):
+            return
+        action_type = action.get("type")
+        if action_type == "assign":
+            _validate_entity_ref(action.get("target"), context)
+        elif action_type == "attr_assign":
+            _validate_entity_ref(action.get("entity"), context)
+        elif action_type == "wait":
+            condition = action.get("condition") or {}
+            expr = condition.get("expr", condition) if isinstance(condition, dict) else condition
+            _validate_expr_entities(expr, context)
+            _validate_action_aliases(action.get("then"), context)
+
     # --- Syncs ---
     syncs: List[IRSync] = []
     for s in expanded_statements:
         if isinstance(s, Sync):
+            for member in s.members:
+                _validate_entity_ref(member, f"sync '{s.name}' member")
+            for member in s.invert:
+                _validate_entity_ref(member, f"sync '{s.name}' inverted member")
             mem = [_resolve_alias(m,amap) for m in s.members]
             inv = [_resolve_alias(m,amap) for m in s.invert]
             props = _props_for_sync(s.kind, mem)
@@ -564,6 +647,10 @@ def analyze(prog: Program) -> IRProgram:
             for c in s.clauses:
                 # IfClause-like items have .condition/.actions
                 if hasattr(c, "condition") and hasattr(c, "actions"):
+                    expr = c.condition.get("expr", c.condition)
+                    _validate_expr_entities(expr, f"rule '{s.name}' condition")
+                    for action in c.actions:
+                        _validate_action_aliases(action, f"rule '{s.name}' action")
                     # Keep alias identifiers intact for tests & codegen (resolve later)
                     # But resolve qualified aliases (ns.alias) so codegen gets real entities
                     cond = _walk_qualified_only(c.condition)
@@ -589,14 +676,28 @@ def analyze(prog: Program) -> IRProgram:
                 elif isinstance(c, dict) and c.get("type") == "arm_when":
                     if arm_when is not None:
                         raise ValueError(f"rule '{s.name}': only one 'arm when' clause is allowed")
-                    arm_when = _walk_qualified_only(c.get("condition") or {})
+                    arm_condition = c.get("condition") or {}
+                    _validate_expr_entities(
+                        arm_condition.get("expr", arm_condition),
+                        f"rule '{s.name}' arm condition",
+                    )
+                    arm_when = _walk_qualified_only(arm_condition)
                 elif isinstance(c, dict) and c.get("type") == "at":
+                    for action in c.get("actions") or []:
+                        _validate_action_aliases(action, f"rule '{s.name}' action")
                     clauses.append({
                         "type": "at",
                         "time": _walk_qualified_only(c.get("time")),
                         "actions": _walk_alias_with_qualified(c.get("actions") or []),
                     })
                 elif isinstance(c, dict) and "condition" in c and "actions" in c:
+                    condition = c["condition"]
+                    _validate_expr_entities(
+                        condition.get("expr", condition),
+                        f"rule '{s.name}' condition",
+                    )
+                    for action in c["actions"]:
+                        _validate_action_aliases(action, f"rule '{s.name}' action")
                     cond = _walk_alias_with_qualified(c["condition"])
                     acts = _walk_alias_with_qualified(c["actions"])
                     clauses.append({"condition": cond, "actions": acts})

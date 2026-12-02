@@ -42,7 +42,10 @@ schedule_transition: SCHEDULE SCHEDULE_TRANSITION
 arm_clause: "arm" "when" "(" expr qualifier? ")" qualifier? ";"?
 
 // ---- Conditions ----
-qualifier: "not_by" ( "this" | "any_hassl" | "rule" "(" CNAME ")" )
+qualifier: "not_by" qualifier_source
+?qualifier_source: "this"                         -> qualifier_this
+                 | "any_hassl"                    -> qualifier_any_hassl
+                 | "rule" "(" CNAME ")"          -> qualifier_rule
 
 ?expr: expr "||" andexpr   -> or_
      | andexpr
@@ -219,12 +222,12 @@ import_item: CNAME ("as" CNAME)?
 // holidays us_ca:
 //   country="US", province="CA", add=["2025-11-28"], remove=["2025-12-26"]
 holidays_decl: "holidays" CNAME ":" holi_kv ("," holi_kv)*
-holi_kv: "country" "=" STRING
-       | "province" "=" STRING
+holi_kv: "country" "=" STRING                      -> holi_country
+       | "province" "=" STRING                     -> holi_province
        | "workdays" "=" "[" daylist "]"            -> holi_workdays
        | "excludes" "=" "[" excludelist "]"        -> holi_excludes
-       | "add" "=" "[" datestr_list "]"
-       | "remove" "=" "[" datestr_list "]"
+       | "add" "=" "[" datestr_list "]"             -> holi_add
+       | "remove" "=" "[" datestr_list "]"          -> holi_remove
 daylist: DAY ("," DAY)*
 excludelist: ("sat"|"sun"|"holiday") ("," ("sat"|"sun"|"holiday"))*
 DAY.2: "mon"|"tue"|"wed"|"thu"|"fri"|"sat"|"sun"
