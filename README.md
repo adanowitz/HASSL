@@ -2,7 +2,7 @@
 
 > **Home Assistant Simple Scripting Language**
 
-![Version](https://img.shields.io/badge/version-v0.6.0-blue)
+![Version](https://img.shields.io/badge/version-v0.6.1-blue)
 
 HASSL is a human-friendly domain-specific language (DSL) for building **loop-safe**, **deterministic**, and **composable** automations for [Home Assistant](https://www.home-assistant.io/).
 
@@ -13,15 +13,32 @@ It compiles lightweight `.hassl` scripts into fully functional YAML packages tha
 ## 🚀 Features
 
 - **Readable DSL** → write logic like natural language (`if motion && lux < 50 then light = on`)
-- **Sync devices** → keep switches, dimmers, and fans perfectly in sync
+- **Sync devices** → propagate the latest switch, dimmer, fan, and light state without replaying stale changes
 - **Schedules** → declare time-based gates (`enable from 08:00 until 19:00`)
 - **Weekday/weekend/holiday schedules** → full support for Home Assistant’s **Workday integration** (v0.4.0)
 - **Loop-safe** → context ID tracking prevents feedback loops
 - **Per-rule enable gates** → `disable rule` or `enable rule` dynamically
 - **Inline waits** → `wait (!motion for 10m)` works like native HA triggers
 - **Color temperature in Kelvin** → `light.kelvin = 2700`
+- **Atomic light updates** → on/off, brightness, and Kelvin assignments are combined into one service call
+- **Color-mode-aware sync** → RGB/HS and color-temperature updates do not overwrite each other
 - **Modular packages/imports** → split automations across files with public/private exports
+- **Strict diagnostics** → unresolved aliases, templates, and template arguments stop compilation with a useful error
 - **Auto-reload resilience** → schedules re-evaluate automatically on HA restart
+
+---
+
+## ✨ What's new in v0.6.1
+
+- Sync writers and recovery automations use latest-value behavior, preventing queued intermediate states and feedback loops.
+- A device returning from `unavailable` restores the current shared state instead of publishing a stale state.
+- Shared light syncs preserve the active color mode and use Home Assistant's `color_temp_kelvin` field.
+- Adjacent light power, brightness, and Kelvin assignments compile into one atomic `light.turn_on` call.
+- Timed waits work when their condition is already true and restart their timer if the condition becomes false.
+- Whole-home builds isolate aliases by package, so common names such as `light` and `motion` cannot leak between rooms.
+- Missing aliases, templates, and invalid template arguments now fail compilation instead of silently generating incomplete output.
+
+See [the v0.6.1 release notes](./RELEASE_NOTES_0.6.1.md) for the complete list.
 
 ---
 
@@ -30,22 +47,27 @@ It compiles lightweight `.hassl` scripts into fully functional YAML packages tha
 ### Basic standalone script
 
 ```hassl
-alias light  = light.wesley_lamp
-alias motion = binary_sensor.wesley_motion_motion
-alias lux    = sensor.wesley_motion_illuminance
+alias light  = light.guest_room_lamp
+alias motion = binary_sensor.guest_room_motion
+alias lux    = sensor.guest_room_illuminance
 
 schedule wake_hours:
   enable from 08:00 until 19:00;
 
-rule wesley_motion_light:
+rule guest_room_motion_light:
   schedule use wake_hours;
   if (motion && lux < 50)
   then light = on;
-  wait (!motion for 10m) light = off
+  light.brightness = 255;
+  light.kelvin = 2700
 
-rule landing_manual_off:
+rule guest_room_motion_off:
+  if (light == on)
+  then wait (!motion for 10m) light = off
+
+rule guest_room_manual_off:
   if (light == off) not_by any_hassl
-  then disable rule wesley_motion_light for 3m
+  then disable rule guest_room_motion_light for 3m
 ```
 
 Produces a complete Home Assistant package with:
@@ -61,9 +83,9 @@ Produces a complete Home Assistant package with:
 # packages/std/shared.hassl
 package std.shared
 
-alias light  = light.wesley_lamp
-alias motion = binary_sensor.wesley_motion_motion
-alias lux    = sensor.wesley_motion_illuminance
+alias light  = light.guest_room_lamp
+alias motion = binary_sensor.guest_room_motion
+alias lux    = sensor.guest_room_illuminance
 
 schedule wake_hours:
   enable from 08:00 until 19:00;
@@ -74,15 +96,20 @@ schedule wake_hours:
 package home.landing
 import std.shared.*
 
-rule wesley_motion_light:
+rule guest_room_motion_light:
   schedule use wake_hours;
   if (motion && lux < 50)
   then light = on;
-  wait (!motion for 10m) light = off
+  light.brightness = 255;
+  light.kelvin = 2700
 
-rule landing_manual_off:
+rule guest_room_motion_off:
+  if (light == on)
+  then wait (!motion for 10m) light = off
+
+rule guest_room_manual_off:
   if (light == off) not_by any_hassl
-  then disable rule wesley_motion_light for 3m
+  then disable rule guest_room_motion_light for 3m
 ```
 
 This setup produces:
@@ -97,6 +124,12 @@ Together, they generate:
 ---
 
 ## 🏗 Installation
+
+```bash
+pip install hassl==0.6.1
+```
+
+Or install the current source checkout:
 
 ```bash
 git clone https://github.com/adanowitz/hassl.git
@@ -158,8 +191,9 @@ intentionally want imported modules included in the same build output.
 
 ## 🔒 Loop Safety & Context Tracking
 
-HASSL automatically writes the **parent context ID** into helper entities before performing actions.  
-This ensures `not_by any_hassl` and `not_by rule("name")` guards work flawlessly, preventing infinite feedback.
+HASSL stamps context and performs the device action inside the same writer script. Sync writers use restart behavior, so a newer change replaces an older pending change rather than waiting behind it. This prevents stale intermediate states from being replayed and stops HASSL-generated changes from feeding back into the same sync.
+
+The `not_by any_hassl`, `not_by this`, and `not_by rule("name")` guards use that context to distinguish external changes from HASSL-generated changes.
 
 ---
 
