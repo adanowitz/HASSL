@@ -53,7 +53,10 @@ def test_sync_onoff_ignores_unknown_and_unavailable_states(tmp_path: Path):
     )
 
     assert upstream["condition"][-1]["value_template"] == (
-        "{{ trigger.from_state.state != 'unavailable' }}"
+        "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}"
+    )
+    assert "trigger.to_state.context.id != hassl_ctx" in (
+        upstream["condition"][0]["value_template"]
     )
 
     recovery = next(
@@ -62,7 +65,9 @@ def test_sync_onoff_ignores_unknown_and_unavailable_states(tmp_path: Path):
         if automation["alias"] == "HASSL sync front_lights recover"
     )
     assert recovery["trigger"] == [
+        {"platform": "state", "entity_id": "light.front_left", "from": "unknown"},
         {"platform": "state", "entity_id": "light.front_left", "from": "unavailable"},
+        {"platform": "state", "entity_id": "light.front_right", "from": "unknown"},
         {"platform": "state", "entity_id": "light.front_right", "from": "unavailable"},
     ]
     assert recovery["condition"] == [{
@@ -116,10 +121,15 @@ def test_sync_recovery_reapplies_attributes_before_onoff(tmp_path: Path):
     )
     sequence = recovery["action"][0]["choose"][0]["sequence"]
 
-    assert sequence[0] == {
+    attribute_choice = sequence[0]["choose"][0]
+    assert attribute_choice["conditions"] == [{
+        "condition": "template",
+        "value_template": "{{ state_attr('light.front_left', 'brightness') is not none }}",
+    }]
+    assert attribute_choice["sequence"] == [{
         "service": "script.hassl_write_sync_front_lights_light_front_left_brightness_set",
         "data": {"value": "{{ states('input_number.hassl_front_lights_brightness') }}"},
-    }
+    }]
     assert sequence[-1] == {
         "service": "script.hassl_write_sync_front_lights_light_front_left_onoff_set",
         "data": {
@@ -133,8 +143,15 @@ def test_sync_recovery_reapplies_attributes_before_onoff(tmp_path: Path):
         if automation["alias"] == "HASSL sync front_lights upstream brightness"
     )
     assert brightness_upstream["condition"][-1]["value_template"] == (
-        "{{ trigger.from_state.state != 'unavailable' }}"
+        "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}"
     )
+
+    scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
+    writer = scripts["hassl_write_sync_front_lights_light_front_left_brightness_set"]
+    assert [step["data"]["entity_id"] for step in writer["sequence"][:2]] == [
+        "input_text.hassl_ctx_light_front_left",
+        "input_text.hassl_ctx_light_front_left_brightness",
+    ]
 
 
 def test_sync_recovery_honors_inversion(tmp_path: Path):
@@ -199,3 +216,47 @@ def test_shared_light_sync_tracks_only_the_active_color_mode(tmp_path: Path):
     assert temp_writer["sequence"][-1]["data"] == {
         "color_temp_kelvin": "{{ value }}",
     }
+
+
+def test_shared_light_recovery_skips_missing_attributes_and_blocks_cross_property_loops(
+    tmp_path: Path,
+):
+    src = '''
+    sync shared [light.living_room, light.den_fan_lights, light.foyer_lights] as den_sync
+    '''
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    sync_data = yaml.safe_load((outdir / "sync_out_den_sync.yaml").read_text())
+    recovery = next(
+        automation
+        for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync den_sync recover"
+    )
+    living_room = recovery["action"][0]["choose"][0]
+
+    attribute_steps = living_room["sequence"][:-1]
+    assert attribute_steps
+    for step in attribute_steps:
+        choice = step["choose"][0]
+        assert "is not none" in choice["conditions"][0]["value_template"]
+
+    scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
+    brightness_writer = scripts[
+        "hassl_write_sync_den_sync_light_living_room_brightness_set"
+    ]
+    assert [
+        step["data"]["entity_id"] for step in brightness_writer["sequence"][:2]
+    ] == [
+        "input_text.hassl_ctx_light_living_room",
+        "input_text.hassl_ctx_light_living_room_brightness",
+    ]
+
+    upstream_onoff = next(
+        automation
+        for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync den_sync upstream onoff"
+    )
+    guard = upstream_onoff["condition"][0]["value_template"]
+    assert "trigger.to_state.context.id != hassl_ctx" in guard
+    assert "trigger.to_state.context.parent_id != hassl_ctx" in guard

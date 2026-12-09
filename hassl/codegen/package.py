@@ -602,14 +602,24 @@ def emit_package(ir: IRProgram, outdir: str):
                 dom = _domain(m)
                 script_key = f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_{prop}_set"
 
-                # Step 1: always stamp context to block feedback loops
+                # Always stamp the entity-wide context.  Attribute writes such as
+                # light.turn_on(brightness=...) can also change on/off state, so a
+                # property-only stamp is not sufficient to block feedback loops.
                 seq = [{
                     "service": "input_text.set_value",
                     "data": {
-                        "entity_id": _context_entity(m, prop if prop != "onoff" else None),
+                        "entity_id": _context_entity(m),
                         "value": "{{ this.context.id }}"
                     }
                 }]
+                if prop != "onoff":
+                    seq.append({
+                        "service": "input_text.set_value",
+                        "data": {
+                            "entity_id": _context_entity(m, prop),
+                            "value": "{{ this.context.id }}",
+                        },
+                    })
 
                 # Step 2: perform the write inside the context-stamping script so
                 # the resulting state event has this script as its parent.
@@ -681,13 +691,15 @@ def emit_package(ir: IRProgram, outdir: str):
                     
                 conditions.append({"condition": "template",
                                    "value_template": (
-                                       "{{ trigger.to_state.context.parent_id != "
-                                       "states('input_text.hassl_ctx_' ~ trigger.entity_id|replace('.','_')) }}"
+                                       "{% set hassl_ctx = states('input_text.hassl_ctx_' ~ "
+                                       "trigger.entity_id|replace('.','_')) %} "
+                                       "{{ trigger.to_state.context.id != hassl_ctx and "
+                                       "trigger.to_state.context.parent_id != hassl_ctx }}"
                                    )
                                    })
                 conditions.append({
                     "condition": "template",
-                    "value_template": "{{ trigger.from_state.state != 'unavailable' }}",
+                    "value_template": "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}",
                 })
                 actions = [{
                     "choose": [
@@ -710,13 +722,17 @@ def emit_package(ir: IRProgram, outdir: str):
                 conditions.append({
                     "condition":"template",
                     "value_template": (
-                        "{{ trigger.to_state.context.parent_id != "
-                        "states('input_text.hassl_ctx_' ~ trigger.entity_id|replace('.', '_') ~ '" + suffix + "')  }}"
+                        "{% set entity_ctx = states('input_text.hassl_ctx_' ~ "
+                        "trigger.entity_id|replace('.', '_')) %} "
+                        "{% set prop_ctx = states('input_text.hassl_ctx_' ~ "
+                        "trigger.entity_id|replace('.', '_') ~ '" + suffix + "') %} "
+                        "{{ trigger.to_state.context.id not in [entity_ctx, prop_ctx] and "
+                        "trigger.to_state.context.parent_id not in [entity_ctx, prop_ctx] }}"
                     )
                 })
                 conditions.append({
                     "condition": "template",
-                    "value_template": "{{ trigger.from_state.state != 'unavailable' }}",
+                    "value_template": "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}",
                 })
                 if prop == "color_temp_kelvin":
                     conditions.append({
@@ -796,14 +812,16 @@ def emit_package(ir: IRProgram, outdir: str):
             continue
 
         triggers = [
-            {"platform": "state", "entity_id": m, "from": "unavailable"}
+            {"platform": "state", "entity_id": m, "from": state}
             for m in s.members
+            for state in ("unknown", "unavailable")
         ]
         member_choices = []
         for m in s.members:
             sequence = []
             for prop in (p for p in props if p != "onoff"):
                 proxy_e = _proxy_entity(s.name, prop)
+                attr = PROP_CONFIG.get(prop, {}).get("upstream", {}).get("attr", prop)
                 if prop == "mute":
                     value = "{{ states('%s') == 'on' }}" % proxy_e
                 else:
@@ -812,20 +830,23 @@ def emit_package(ir: IRProgram, outdir: str):
                     "service": "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_{prop}_set",
                     "data": {"value": value},
                 }
+                recovery_conditions = [{
+                    "condition": "template",
+                    "value_template": "{{ state_attr('%s', '%s') is not none }}" % (m, attr),
+                }]
                 if prop in ("color_temp_kelvin", "hs_color"):
                     expected_mode = "color_temp" if prop == "color_temp_kelvin" else "hs"
-                    sequence.append({
-                        "choose": [{
-                            "conditions": [{
-                                "condition": "state",
-                                "entity_id": f"input_text.hassl_{_safe(s.name)}_color_mode",
-                                "state": expected_mode,
-                            }],
-                            "sequence": [writer_call],
-                        }]
+                    recovery_conditions.append({
+                        "condition": "state",
+                        "entity_id": f"input_text.hassl_{_safe(s.name)}_color_mode",
+                        "state": expected_mode,
                     })
-                else:
-                    sequence.append(writer_call)
+                sequence.append({
+                    "choose": [{
+                        "conditions": recovery_conditions,
+                        "sequence": [writer_call],
+                    }],
+                })
 
             proxy_e = _proxy_entity(s.name, "onoff")
             writer = "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_onoff_set"
