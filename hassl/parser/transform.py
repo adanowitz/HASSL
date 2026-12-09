@@ -507,16 +507,17 @@ class HasslTransformer(Transformer):
         )
 
     def sched_holiday_only(self, *args):
-        ident = None; start=None; end=None
+        ident = None; start=None; end=None; psel=None
         for a in args:
-            if isinstance(a, Token) and a.type == "CNAME": ident = str(a)
+            if isinstance(a, nodes.PeriodSelector): psel = a
+            elif isinstance(a, Token) and a.type == "CNAME": ident = str(a)
             elif isinstance(a, tuple) and a and a[0] == "time": start, end = a[1], a[2]
             elif isinstance(a, dict) and "start" in a and "end" in a: start, end = a["start"], a["end"]
             elif isinstance(a, str) and a not in ("on","holidays",";"): ident = a
         return nodes.ScheduleWindow(
                                     start=start if start is not None else {"kind": "clock", "value": "00:00"},
                                     end=end if end is not None else {"kind": "clock", "value": "00:00"},
-                                    day_selector="daily", period=None,
+                                    day_selector="daily", period=psel,
                                     holiday_ref=str(ident) if ident is not None else "",
                                     holiday_mode="only")
 

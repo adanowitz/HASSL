@@ -112,10 +112,10 @@ schedule_legacy_clause: schedule_op FROM time_spec schedule_end? ";"
 // Structured schedule window syntax. Window edges accept clocks or solar events
 // with offsets, for example sunset-30m-sunrise+15m.
 //   [during <period>] on (weekdays | weekends | daily) <time>-<time> [except holidays <id>] ;
-//   on holidays <id> <time>-<time> ;
+//   [during <period>] on holidays <id> <time>-<time> ;
 schedule_window_clause: period? "on" day_selector time_range holiday_mod? ";"
 
-sched_holiday_only: "on" "holidays" CNAME time_range ";"
+sched_holiday_only: period? "on" "holidays" CNAME time_range ";"
 // Periods
 period: "during" "months" month_range
       | "during" "dates"  mmdd_range

@@ -270,8 +270,9 @@ Once created, HASSL automatically references them in generated automations.
 HASSL v0.4.0 includes early support for:
 
 ```hassl
-on months Jun–Aug 07:00–22:00;
-on dates 12-24..01-02 06:00–20:00;
+during months Jun,Jul,Aug on daily 07:00-22:00;
+during dates 12-24..01-02 on daily 06:00-20:00;
+during months Oct,Nov,Dec on holidays us_ca 00:00-00:00;
 ```
 
 These may compile successfully but are **not yet validated in production**.  

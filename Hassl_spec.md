@@ -346,6 +346,7 @@ schedule wake:
   on weekdays 08:00-19:00;
   on weekends sunset-22:00 except holidays us;
   on holidays us sunset-sunrise;
+  during months Oct,Nov,Dec on holidays us 00:00-00:00;
 ```
 **Codegen** emits an **input_boolean** gate per schedule window set:
 ```
@@ -354,7 +355,8 @@ input_boolean.hassl_sched_<package>_<name>
 Rules gate on **either** the window boolean or the legacy binary_sensor (OR’d), so older schedule forms and new window forms interoperate.
 
 Structured windows accept clock times, `sunrise`, `sunset`, and signed solar
-offsets on either edge, such as `sunset-30m-sunrise+15m`.
+offsets on either edge, such as `sunset-30m-sunrise+15m`. A `during` period can
+qualify ordinary day windows and holiday-only windows.
 
 ### Inline Rule Schedules
 ```hassl

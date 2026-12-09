@@ -318,6 +318,56 @@ schedule lighting:
     }
 
 
+def test_holiday_only_window_accepts_month_period(tmp_path: Path):
+    src = """
+package home.seasonal
+
+holidays us_ca:
+  country="US", province="CA"
+
+schedule night_lights:
+  on daily sunset-22:00;
+  during months Oct,Nov,Dec on daily 16:00-22:00;
+  during months Oct,Nov,Dec on holidays us_ca 00:00-00:00;
+"""
+    program = parse_hassl(src)
+    ir = analyze(program)
+    setattr(ir, "package", program.package)
+
+    windows = ir.to_dict()["schedules_windows"]["night_lights"]
+    holiday_window = windows[2]
+    assert holiday_window["day_selector"] == "daily"
+    assert holiday_window["holiday_ref"] == "us_ca"
+    assert holiday_window["holiday_mode"] == "only"
+    assert holiday_window["period"] == {
+        "kind": "months",
+        "data": {"list": ["Oct", "Nov", "Dec"]},
+    }
+
+    outdir = tmp_path / "out_seasonal"
+    pkg_codegen.emit_package(ir, str(outdir))
+    schedule_doc = yaml.safe_load(
+        (outdir / "schedule_home.seasonal_night_lights.yaml").read_text()
+    )
+    holiday_on = next(
+        automation
+        for automation in schedule_doc["automation"]
+        if automation["alias"].endswith(" on_2")
+    )
+    assert any(
+        condition.get("entity_id") == "binary_sensor.hassl_holiday_us_ca"
+        and condition.get("state") == "on"
+        for condition in holiday_on["condition"]
+    )
+    assert any(
+        str(condition.get("entity_id", "")).startswith(
+            "binary_sensor.hassl_period_home.seasonal_night_lights_"
+        )
+        and condition.get("state") == "on"
+        for condition in holiday_on["condition"]
+    )
+
+
 def test_schedule_use_missing_declaration_raises(tmp_path: Path):
     """Using a schedule that isn't declared/imported in this package should raise a helpful error."""
     landing = tmp_path / "home" / "landing.hassl"
