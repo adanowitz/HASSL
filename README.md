@@ -2,7 +2,7 @@
 
 > **Home Assistant Simple Scripting Language**
 
-![Version](https://img.shields.io/badge/version-v0.6.1-blue)
+![Version](https://img.shields.io/badge/version-v0.7.0-blue)
 
 HASSL is a human-friendly domain-specific language (DSL) for building **loop-safe**, **deterministic**, and **composable** automations for [Home Assistant](https://www.home-assistant.io/).
 
@@ -28,17 +28,16 @@ It compiles lightweight `.hassl` scripts into fully functional YAML packages tha
 
 ---
 
-## ✨ What's new in v0.6.1
+## ✨ What's new in v0.7.0
 
-- Sync writers and recovery automations use latest-value behavior, preventing queued intermediate states and feedback loops.
-- A device returning from `unavailable` restores the current shared state instead of publishing a stale state.
-- Shared light syncs preserve the active color mode and use Home Assistant's `color_temp_kelvin` field.
-- Adjacent light power, brightness, and Kelvin assignments compile into one atomic `light.turn_on` call.
-- Timed waits work when their condition is already true and restart their timer if the condition becomes false.
-- Whole-home builds isolate aliases by package, so common names such as `light` and `motion` cannot leak between rooms.
-- Missing aliases, templates, and invalid template arguments now fail compilation instead of silently generating incomplete output.
+- Syncs inspect live Home Assistant capabilities before propagating attributes, so brightness-only lights never receive color commands.
+- `sync shared` enables an attribute only when every member supports it; `sync all` targets only capable members.
+- Recovery from `unknown` or `unavailable` restores proxy state without publishing a reconnecting device's stale state.
+- Sync groups reconcile restored proxy values after Home Assistant restarts, covering recovery transitions missed during startup.
+- Context-stamped writers block cross-property feedback loops while preserving latest-value behavior.
+- Holiday schedule windows can be limited to month, recurring date, or absolute date ranges.
 
-See [the v0.6.1 release notes](./RELEASE_NOTES_0.6.1.md) for the complete list.
+See [the v0.7.0 release notes](./RELEASE_NOTES_0.7.0.md) for the complete list.
 
 ---
 
@@ -126,7 +125,7 @@ Together, they generate:
 ## 🏗 Installation
 
 ```bash
-pip install hassl==0.6.1
+pip install hassl==0.7.0
 ```
 
 Or install the current source checkout:
