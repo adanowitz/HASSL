@@ -81,6 +81,81 @@ def _context_entity(entity: str, prop: str = None) -> str:
 def _domain(entity: str) -> str:
     return entity.split(".", 1)[0]
 
+def _member_support_expr(entity: str, prop: str) -> str:
+    """Return a runtime Jinja expression for an entity's property support.
+
+    Home Assistant's entity domain is too coarse for lights: an on/off light,
+    a dimmer, and a color bulb are all ``light.*`` entities.  Use the stable
+    ``supported_color_modes`` attribute for light capabilities and fall back to
+    the property's state attribute for the other supported domains.
+    """
+    entity_q = repr(entity)
+    if prop == "onoff":
+        return "true"
+    if _domain(entity) == "light":
+        modes = f"(state_attr({entity_q}, 'supported_color_modes') or [])"
+        if prop == "brightness":
+            supported = [
+                "brightness", "color_temp", "hs", "xy", "rgb", "rgbw",
+                "rgbww",
+            ]
+            return "(" + " or ".join(f"'{mode}' in {modes}" for mode in supported) + ")"
+        if prop in ("color_temp_kelvin", "kelvin"):
+            return f"('color_temp' in {modes})"
+        if prop == "hs_color":
+            supported = ["hs", "xy", "rgb", "rgbw", "rgbww"]
+            return "(" + " or ".join(f"'{mode}' in {modes}" for mode in supported) + ")"
+    attr = PROP_CONFIG.get(prop, {}).get("upstream", {}).get("attr", prop)
+    return f"(state_attr({entity_q}, {attr!r}) is not none)"
+
+def _sync_support_expr(sync: IRSync, prop: str, member: str) -> str:
+    """Return the capability expression appropriate for a sync write/read.
+
+    ``shared`` is group-wide: every member must support a property.  Other sync
+    kinds guard the member being read or written, which also makes ``all`` safe
+    for heterogeneous groups.
+    """
+    if prop == "onoff":
+        return "true"
+    members = sync.members if sync.kind == "shared" else [member]
+    return "(" + " and ".join(_member_support_expr(m, prop) for m in members) + ")"
+
+def _support_condition(sync: IRSync, prop: str, member: str) -> Dict[str, str]:
+    return {
+        "condition": "template",
+        "value_template": "{{ " + _sync_support_expr(sync, prop, member) + " }}",
+    }
+
+def _upstream_support_condition(sync: IRSync, prop: str) -> Dict[str, str]:
+    if sync.kind == "shared":
+        expr = _sync_support_expr(sync, prop, sync.members[0])
+    elif prop == "brightness":
+        modes = "(trigger.to_state.attributes.get('supported_color_modes') or [])"
+        supported = [
+            "brightness", "color_temp", "hs", "xy", "rgb", "rgbw",
+            "rgbww",
+        ]
+        expr = "(" + " or ".join(f"'{mode}' in {modes}" for mode in supported) + ")"
+    elif prop in ("color_temp_kelvin", "kelvin"):
+        expr = "'color_temp' in (trigger.to_state.attributes.get('supported_color_modes') or [])"
+    elif prop == "hs_color":
+        modes = "(trigger.to_state.attributes.get('supported_color_modes') or [])"
+        supported = ["hs", "xy", "rgb", "rgbw", "rgbww"]
+        expr = "(" + " or ".join(f"'{mode}' in {modes}" for mode in supported) + ")"
+    else:
+        attr = PROP_CONFIG.get(prop, {}).get("upstream", {}).get("attr", prop)
+        expr = f"trigger.to_state.attributes.get({attr!r}) is not none"
+    return {"condition": "template", "value_template": "{{ " + expr + " }}"}
+
+def _available_condition(entity: str) -> Dict[str, str]:
+    return {
+        "condition": "template",
+        "value_template": (
+            "{{ states(" + repr(entity) + ") not in "
+            "['unknown', 'unavailable'] }}"
+        ),
+    }
+
 def _gate_entity_for_schedule(resolved: str, is_window: bool) -> str:
     # resolved is "pkg.name" (your analyzer already normalizes)
     pkg, name = resolved.rsplit(".", 1) if "." in resolved else ("", resolved)
@@ -605,13 +680,20 @@ def emit_package(ir: IRProgram, outdir: str):
                 # Always stamp the entity-wide context.  Attribute writes such as
                 # light.turn_on(brightness=...) can also change on/off state, so a
                 # property-only stamp is not sufficient to block feedback loops.
-                seq = [{
+                # Refuse unavailable targets before stamping context or issuing
+                # a service call. Attribute writers also enforce live capability
+                # support as a final defense even when called outside the normal
+                # upstream/downstream automations.
+                seq = [_available_condition(m)]
+                if prop != "onoff":
+                    seq.append(_support_condition(s, prop, m))
+                seq.append({
                     "service": "input_text.set_value",
                     "data": {
                         "entity_id": _context_entity(m),
                         "value": "{{ this.context.id }}"
                     }
-                }]
+                })
                 if prop != "onoff":
                     seq.append({
                         "service": "input_text.set_value",
@@ -734,6 +816,7 @@ def emit_package(ir: IRProgram, outdir: str):
                     "condition": "template",
                     "value_template": "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}",
                 })
+                conditions.append(_upstream_support_condition(s, prop))
                 if prop == "color_temp_kelvin":
                     conditions.append({
                         "condition": "template",
@@ -821,7 +904,6 @@ def emit_package(ir: IRProgram, outdir: str):
             sequence = []
             for prop in (p for p in props if p != "onoff"):
                 proxy_e = _proxy_entity(s.name, prop)
-                attr = PROP_CONFIG.get(prop, {}).get("upstream", {}).get("attr", prop)
                 if prop == "mute":
                     value = "{{ states('%s') == 'on' }}" % proxy_e
                 else:
@@ -830,10 +912,16 @@ def emit_package(ir: IRProgram, outdir: str):
                     "service": "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_{prop}_set",
                     "data": {"value": value},
                 }
-                recovery_conditions = [{
-                    "condition": "template",
-                    "value_template": "{{ state_attr('%s', '%s') is not none }}" % (m, attr),
-                }]
+                recovery_conditions = [
+                    _support_condition(s, prop, m),
+                    {
+                        "condition": "template",
+                        "value_template": (
+                            "{{ states('%s') not in ['unknown', 'unavailable', 'none', ''] }}"
+                            % proxy_e
+                        ),
+                    },
+                ]
                 if prop in ("color_temp_kelvin", "hs_color"):
                     expected_mode = "color_temp" if prop == "color_temp_kelvin" else "hs"
                     recovery_conditions.append({
@@ -851,8 +939,16 @@ def emit_package(ir: IRProgram, outdir: str):
             proxy_e = _proxy_entity(s.name, "onoff")
             writer = "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_onoff_set"
             sequence.append({
-                "service": writer,
-                "data": {"target_state": "{{ states('%s') }}" % proxy_e},
+                "choose": [{
+                    "conditions": [{
+                        "condition": "template",
+                        "value_template": "{{ states('%s') in ['on', 'off'] }}" % proxy_e,
+                    }],
+                    "sequence": [{
+                        "service": writer,
+                        "data": {"target_state": "{{ states('%s') }}" % proxy_e},
+                    }],
+                }],
             })
             member_choices.append({
                 "conditions": [{
@@ -872,6 +968,25 @@ def emit_package(ir: IRProgram, outdir: str):
                     "value_template": "{{ trigger.to_state.state not in ['unknown', 'unavailable'] }}",
                 }],
                 "action": [{"choose": member_choices}],
+            })
+
+            # State transitions that occur while Home Assistant is starting can
+            # precede automation setup and are therefore invisible to the
+            # recovery triggers above. Reconcile every currently available
+            # member from the restored proxies once startup completes.
+            startup_actions = []
+            for m, member_choice in zip(s.members, member_choices):
+                startup_actions.append({
+                    "choose": [{
+                        "conditions": [_available_condition(m)],
+                        "sequence": copy.deepcopy(member_choice["sequence"]),
+                    }],
+                })
+            automations.append({
+                "alias": f"HASSL sync {s.name} reconcile startup",
+                "mode": "restart",
+                "trigger": [{"platform": "homeassistant", "event": "start"}],
+                "action": startup_actions,
             })
 
     # ---------- Downstream automations ----------
@@ -927,7 +1042,10 @@ def emit_package(ir: IRProgram, outdir: str):
                     actions.append({
                         "choose":[
                             {
-                                "conditions":[{"condition":"template","value_template": diff_tpl}],
+                                "conditions":[
+                                    _support_condition(s, prop, m),
+                                    {"condition":"template","value_template": diff_tpl},
+                                ],
                                 "sequence":[
                                     {"service":"script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_{prop}_set","data":{"value": val_expr}}
                                 ]
@@ -940,13 +1058,15 @@ def emit_package(ir: IRProgram, outdir: str):
                     "trigger": trigger,
                     "action": actions,
                 }
+                if s.kind == "shared":
+                    downstream["condition"] = [_support_condition(s, prop, s.members[0])]
                 if prop in ("color_temp_kelvin", "hs_color"):
                     expected_mode = "color_temp" if prop == "color_temp_kelvin" else "hs"
-                    downstream["condition"] = [{
+                    downstream.setdefault("condition", []).append({
                         "condition": "state",
                         "entity_id": f"input_text.hassl_{_safe(s.name)}_color_mode",
                         "state": expected_mode,
-                    }]
+                    })
                 automations.append(downstream)
 
     # ---------- New schedule windows (emit input_boolean + minute/sun maintenance automation) ----------

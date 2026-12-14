@@ -80,12 +80,24 @@ def test_sync_onoff_ignores_unknown_and_unavailable_states(tmp_path: Path):
         "{{ trigger.entity_id == 'light.front_left' }}"
     )
     assert recovery["mode"] == "restart"
-    assert left_recovery["sequence"][-1] == {
+    final_recovery = left_recovery["sequence"][-1]["choose"][0]
+    assert "in ['on', 'off']" in final_recovery["conditions"][0]["value_template"]
+    assert final_recovery["sequence"] == [{
         "service": "script.hassl_write_sync_front_lights_light_front_left_onoff_set",
         "data": {
             "target_state": "{{ states('input_boolean.hassl_front_lights_onoff') }}",
         },
-    }
+    }]
+
+    startup = next(
+        automation
+        for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync front_lights reconcile startup"
+    )
+    assert startup["trigger"] == [{"platform": "homeassistant", "event": "start"}]
+    assert "unavailable" in (
+        startup["action"][0]["choose"][0]["conditions"][0]["value_template"]
+    )
 
     downstream = next(
         automation
@@ -122,33 +134,33 @@ def test_sync_recovery_reapplies_attributes_before_onoff(tmp_path: Path):
     sequence = recovery["action"][0]["choose"][0]["sequence"]
 
     attribute_choice = sequence[0]["choose"][0]
-    assert attribute_choice["conditions"] == [{
-        "condition": "template",
-        "value_template": "{{ state_attr('light.front_left', 'brightness') is not none }}",
-    }]
+    assert "supported_color_modes" in attribute_choice["conditions"][0]["value_template"]
+    assert "hassl_front_lights_brightness" in attribute_choice["conditions"][1]["value_template"]
     assert attribute_choice["sequence"] == [{
         "service": "script.hassl_write_sync_front_lights_light_front_left_brightness_set",
         "data": {"value": "{{ states('input_number.hassl_front_lights_brightness') }}"},
     }]
-    assert sequence[-1] == {
+    assert sequence[-1]["choose"][0]["sequence"] == [{
         "service": "script.hassl_write_sync_front_lights_light_front_left_onoff_set",
         "data": {
             "target_state": "{{ states('input_boolean.hassl_front_lights_onoff') }}",
         },
-    }
+    }]
 
     brightness_upstream = next(
         automation
         for automation in sync_data["automation"]
         if automation["alias"] == "HASSL sync front_lights upstream brightness"
     )
-    assert brightness_upstream["condition"][-1]["value_template"] == (
-        "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}"
+    assert any(
+        condition["value_template"]
+        == "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}"
+        for condition in brightness_upstream["condition"]
     )
 
     scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
     writer = scripts["hassl_write_sync_front_lights_light_front_left_brightness_set"]
-    assert [step["data"]["entity_id"] for step in writer["sequence"][:2]] == [
+    assert [step["data"]["entity_id"] for step in writer["sequence"][2:4]] == [
         "input_text.hassl_ctx_light_front_left",
         "input_text.hassl_ctx_light_front_left_brightness",
     ]
@@ -170,7 +182,7 @@ def test_sync_recovery_honors_inversion(tmp_path: Path):
         if automation["alias"] == "HASSL sync front_lights recover"
     )
     right_recovery = recovery["action"][0]["choose"][1]
-    assert right_recovery["sequence"][-1]["data"]["target_state"] == (
+    assert right_recovery["sequence"][-1]["choose"][0]["sequence"][0]["data"]["target_state"] == (
         "{{ states('input_boolean.hassl_front_lights_onoff') }}"
     )
 
@@ -239,14 +251,14 @@ def test_shared_light_recovery_skips_missing_attributes_and_blocks_cross_propert
     assert attribute_steps
     for step in attribute_steps:
         choice = step["choose"][0]
-        assert "is not none" in choice["conditions"][0]["value_template"]
+        assert "supported_color_modes" in choice["conditions"][0]["value_template"]
 
     scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
     brightness_writer = scripts[
         "hassl_write_sync_den_sync_light_living_room_brightness_set"
     ]
     assert [
-        step["data"]["entity_id"] for step in brightness_writer["sequence"][:2]
+        step["data"]["entity_id"] for step in brightness_writer["sequence"][2:4]
     ] == [
         "input_text.hassl_ctx_light_living_room",
         "input_text.hassl_ctx_light_living_room_brightness",
@@ -260,3 +272,54 @@ def test_shared_light_recovery_skips_missing_attributes_and_blocks_cross_propert
     guard = upstream_onoff["condition"][0]["value_template"]
     assert "trigger.to_state.context.id != hassl_ctx" in guard
     assert "trigger.to_state.context.parent_id != hassl_ctx" in guard
+
+
+def test_shared_light_capabilities_are_guarded_group_wide(tmp_path: Path):
+    src = '''
+    sync shared [light.living_room_den_cans, light.den_fan_lights, light.foyer] as den_sync
+    '''
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    sync_data = yaml.safe_load((outdir / "sync_out_den_sync.yaml").read_text())
+    color_upstream = next(
+        automation for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync den_sync upstream color_temp_kelvin"
+    )
+    support = color_upstream["condition"][2]["value_template"]
+    assert "light.living_room_den_cans" in support
+    assert "light.den_fan_lights" in support
+    assert "light.foyer" in support
+    assert support.count("'color_temp' in") == 3
+
+    color_downstream = next(
+        automation for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync den_sync downstream color_temp_kelvin"
+    )
+    assert "light.living_room_den_cans" in color_downstream["condition"][0]["value_template"]
+    assert color_downstream["condition"][1]["state"] == "color_temp"
+
+    scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
+    color_writer = scripts[
+        "hassl_write_sync_den_sync_light_living_room_den_cans_color_temp_kelvin_set"
+    ]
+    writer_guard = color_writer["sequence"][1]["value_template"]
+    assert "light.living_room_den_cans" in writer_guard
+    assert "light.den_fan_lights" in writer_guard
+    assert "light.foyer" in writer_guard
+
+
+def test_all_sync_guards_each_member_individually(tmp_path: Path):
+    src = '''
+    sync all [light.dimmer, light.color] as mixed_sync
+    '''
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
+    writer = scripts[
+        "hassl_write_sync_mixed_sync_light_dimmer_color_temp_kelvin_set"
+    ]
+    guard = writer["sequence"][1]["value_template"]
+    assert "light.dimmer" in guard
+    assert "light.color" not in guard
