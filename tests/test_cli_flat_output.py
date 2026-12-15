@@ -1,8 +1,89 @@
 from pathlib import Path
+import json
 
+import pytest
 import yaml
 
 from hassl import cli
+
+
+def test_validate_reports_resolved_counts_without_writing_yaml(
+    tmp_path: Path, monkeypatch, capsys
+):
+    source = tmp_path / "room.hassl"
+    source.write_text(
+        """
+package home.room
+alias first = light.first
+alias second = light.second
+sync shared [first, second] as room_sync
+"""
+    )
+    monkeypatch.chdir(tmp_path)
+
+    cli.main(["validate", str(source)])
+
+    output = capsys.readouterr().out
+    assert "Valid: 1 source file(s), 1 package(s)" in output
+    assert "2 alias(es), 1 sync(s)" in output
+    assert not (tmp_path / "packages").exists()
+
+
+def test_validate_rejects_sync_with_no_common_capability(tmp_path: Path, capsys):
+    source = tmp_path / "bad.hassl"
+    source.write_text(
+        """
+package home.bad
+sync shared [sensor.first, sensor.second] as bad_sync
+"""
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["validate", str(source)])
+
+    assert exc.value.code == 1
+    assert "resolves to no synchronizable properties" in capsys.readouterr().out
+
+
+def test_explain_describes_sync_members_capabilities_and_recovery(
+    tmp_path: Path, capsys
+):
+    source = tmp_path / "den.hassl"
+    source.write_text(
+        """
+package home.den
+sync shared [light.cans, light.fan, light.foyer] as den_sync
+"""
+    )
+
+    cli.main(["explain", str(source)])
+
+    output = capsys.readouterr().out
+    assert "Package home.den" in output
+    assert "den_sync (shared)" in output
+    assert "Members: light.cans, light.fan, light.foyer" in output
+    assert "Candidate properties: brightness, color_temp_kelvin, hs_color, onoff" in output
+    assert "active only while every member reports support" in output
+    assert "restored proxies reconcile to available members" in output
+
+
+def test_explain_json_is_machine_readable(tmp_path: Path, capsys):
+    source = tmp_path / "porch.hassl"
+    source.write_text(
+        """
+package home.porch
+alias porch = light.porch
+rule porch_on:
+  if (porch == off) then porch = on
+"""
+    )
+
+    cli.main(["explain", str(source), "--json"])
+
+    report = json.loads(capsys.readouterr().out)
+    assert report[0]["package"] == "home.porch"
+    assert report[0]["ir"]["aliases"] == {"porch": "light.porch"}
+    assert report[0]["ir"]["rules"][0]["name"] == "porch_on"
 
 
 def test_directory_compile_writes_all_packages_at_output_top_level(

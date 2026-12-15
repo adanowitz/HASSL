@@ -162,6 +162,23 @@ helpers owned by the common package. Compile the common module separately (or
 compile the whole source root once). Use `--include-dependencies` only when you
 intentionally want imported modules included in the same build output.
 
+Validate source and imported symbols without writing any YAML:
+
+```bash
+hasslc validate ./home --module-root ./
+```
+
+Explain the resolved aliases, sync capabilities and recovery policy, rules, and
+schedules that HASSL will generate:
+
+```bash
+hasslc explain ./home/den --module-root ./
+```
+
+Both inspection commands accept `--json` for scripts and editor integrations.
+Use `--include-dependencies` with `explain` when the report should also include
+autoloaded packages.
+
 ---
 
 ## 📦 Output Files

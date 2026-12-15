@@ -1,5 +1,6 @@
 import argparse
-import os, json, glob
+import os, json, glob, sys
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, Tuple, List
 from .parser.loader import load_grammar_text
@@ -95,12 +96,12 @@ def _collect_public_exports(prog: Program, pkg: str) -> Dict[Tuple[str,str,str],
 def _scan_hassl_files(path: Path) -> List[Path]:
     if path.is_file():
         return [path]
-    return [Path(p) for p in glob.glob(str(path / "**" / "*.hassl"), recursive=True)]
+    return sorted(Path(p) for p in glob.glob(str(path / "**" / "*.hassl"), recursive=True))
 
 def _module_to_path(module_root: Path, module: str) -> Path:
     return (module_root / Path(module.replace(".", "/"))).with_suffix(".hassl")
 
-def _ensure_imports_loaded(programs, module_root: Path):
+def _ensure_imports_loaded(programs, module_root: Path, verbose: bool = True):
     """If imported packages aren't parsed yet, try to load their .hassl files from module_root."""
     # Track both package names (from parsed files) and module ids (from import statements)
     known_pkgs = {pkg for _, _, pkg in programs}
@@ -157,18 +158,21 @@ def _ensure_imports_loaded(programs, module_root: Path):
                     tried = ", ".join(
                         str(_module_to_path(module_root, mod)) for mod in module_candidates
                     )
-                    print(f"[hasslc] Autoload candidate MISS for '{abs_mod}': {tried}")
+                    if verbose:
+                        print(f"[hasslc] Autoload candidate MISS for '{abs_mod}': {tried}")
                     seen_modules.add(attempt_key)  # mark as tried to avoid spamming
                     continue
                 resolved_mod, candidate = found
 
                 if candidate in seen_paths:
                     # We’ve already parsed this exact file; mark its module and move on
-                    print(f"[hasslc] Autoload candidate SKIP (already loaded) for '{resolved_mod}': {candidate}")
+                    if verbose:
+                        print(f"[hasslc] Autoload candidate SKIP (already loaded) for '{resolved_mod}': {candidate}")
                     seen_modules.add(attempt_key)
                     continue
 
-                print(f"[hasslc] Autoload candidate FOUND for '{resolved_mod}': {candidate}")
+                if verbose:
+                    print(f"[hasslc] Autoload candidate FOUND for '{resolved_mod}': {candidate}")
                 with open(candidate, "r", encoding="utf-8") as f:
                     text = f.read()
 
@@ -182,27 +186,218 @@ def _ensure_imports_loaded(programs, module_root: Path):
                 seen_modules.add(attempt_key)
                 seen_paths.add(candidate)
                 added = True
-                
-def main():
-    print("[hasslc] Using CLI file:", __file__)
-    ap = argparse.ArgumentParser(prog="hasslc", description="HASSL Compiler")
+
+def _parse_args(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    command = "compile"
+    if raw and raw[0] in ("validate", "explain"):
+        command = raw.pop(0)
+
+    description = {
+        "compile": "HASSL Compiler",
+        "validate": "Validate HASSL source without generating YAML",
+        "explain": "Explain resolved HASSL behavior without generating YAML",
+    }[command]
+    prog = "hasslc" if command == "compile" else f"hasslc {command}"
+    ap = argparse.ArgumentParser(prog=prog, description=description)
     ap.add_argument("input", help="Input .hassl file OR directory")
-    ap.add_argument("-o", "--out", default="./packages/out", help="Output directory root for HA package(s)")
     ap.add_argument("--module-root", default=None, help="Optional root to derive package names from paths")
     ap.add_argument(
         "--include-dependencies",
         action="store_true",
-        help="Also emit packages autoloaded only to resolve imports",
+        help="Include autoloaded dependency packages in output or reports",
     )
-    ap.add_argument(
-        "--debug-ir",
-        action="store_true",
-        help="Write namespaced IR and export-index JSON diagnostics",
-    )
-    args = ap.parse_args()
+    if command == "compile":
+        ap.add_argument("-o", "--out", default="./packages/out", help="Output directory root for HA package(s)")
+        ap.add_argument(
+            "--debug-ir",
+            action="store_true",
+            help="Write namespaced IR and export-index JSON diagnostics",
+        )
+    else:
+        ap.add_argument(
+            "--json",
+            action="store_true",
+            help="Write the validation or explanation report as JSON",
+        )
+    args = ap.parse_args(raw)
+    args.command = command
+    return args
+
+def _import_candidates(importer_pkg: str, raw_mod: str) -> List[str]:
+    abs_mod = _normalize_module(importer_pkg, raw_mod)
+    candidates: List[str] = []
+    if not raw_mod.startswith(".") and importer_pkg:
+        namespace = importer_pkg.split(".", 1)[0]
+        if namespace and not abs_mod.startswith(namespace + "."):
+            candidates.append(f"{namespace}.{abs_mod}")
+    candidates.append(abs_mod)
+    return list(dict.fromkeys(candidates))
+
+def _validate_programs(programs, all_ir, entry_paths):
+    errors: List[str] = []
+    warnings: List[str] = []
+    entries = [(path, prog, pkg) for path, prog, pkg in programs if path.resolve() in entry_paths]
+
+    package_paths = defaultdict(list)
+    slug_packages = defaultdict(set)
+    for path, _prog, pkg in entries:
+        package_paths[pkg].append(path)
+        slug_packages[pkg.replace(".", "_")].add(pkg)
+    for pkg, paths in sorted(package_paths.items()):
+        if len(paths) > 1:
+            joined = ", ".join(str(path) for path in paths)
+            errors.append(f"package '{pkg}' is declared by multiple entry files: {joined}")
+    for slug, packages in sorted(slug_packages.items()):
+        if len(packages) > 1:
+            errors.append(
+                f"packages {', '.join(sorted(packages))} generate the same output namespace '{slug}'"
+            )
+
+    known_packages = {pkg for _path, _prog, pkg in programs}
+    public_names = Counter()
+    for path, prog, pkg in programs:
+        for imp in getattr(prog, "imports", []) or []:
+            if not isinstance(imp, dict) or imp.get("type") != "import":
+                continue
+            raw_mod = imp.get("module", "")
+            if raw_mod and not any(candidate in known_packages for candidate in _import_candidates(pkg, raw_mod)):
+                warnings.append(f"{path}: imported package '{raw_mod}' was not found")
+        for statement in prog.statements:
+            if isinstance(statement, Alias) and not statement.private:
+                public_names[(pkg, "alias", statement.name)] += 1
+            elif isinstance(statement, Schedule) and not statement.private:
+                public_names[(pkg, "schedule", statement.name)] += 1
+            elif isinstance(statement, TemplateDecl) and not statement.private:
+                public_names[(pkg, "template", statement.name)] += 1
+    for (pkg, kind, name), count in sorted(public_names.items()):
+        if count > 1:
+            errors.append(f"package '{pkg}' exports duplicate {kind} '{name}'")
+
+    selected_ir = [item for item in all_ir if item[0].resolve() in entry_paths]
+    for path, pkg, ir in selected_ir:
+        sync_counts = Counter(sync.name for sync in ir.syncs)
+        rule_counts = Counter(rule.name for rule in ir.rules)
+        for name, count in sorted(sync_counts.items()):
+            if count > 1:
+                errors.append(f"{path}: duplicate sync name '{name}'")
+        for name, count in sorted(rule_counts.items()):
+            if count > 1:
+                errors.append(f"{path}: duplicate rule name '{name}'")
+        for sync in ir.syncs:
+            if len(sync.members) != len(set(sync.members)):
+                errors.append(f"{path}: sync '{sync.name}' contains duplicate members")
+            missing_inverts = sorted(set(sync.invert) - set(sync.members))
+            if missing_inverts:
+                errors.append(
+                    f"{path}: sync '{sync.name}' inverts non-member entities: {', '.join(missing_inverts)}"
+                )
+            if not sync.properties:
+                errors.append(
+                    f"{path}: sync '{sync.name}' ({sync.kind}) resolves to no synchronizable properties"
+                )
+
+    counts = {
+        "source_files": len(entries),
+        "packages": len({pkg for _path, _prog, pkg in entries}),
+        "aliases": sum(len(ir.aliases) for _path, _pkg, ir in selected_ir),
+        "syncs": sum(len(ir.syncs) for _path, _pkg, ir in selected_ir),
+        "rules": sum(len(ir.rules) for _path, _pkg, ir in selected_ir),
+        "schedules": sum(
+            len(set(ir.schedules or {}) | set(ir.schedules_windows or {}))
+            for _path, _pkg, ir in selected_ir
+        ),
+    }
+    return errors, warnings, counts
+
+def _print_validation(errors, warnings, counts, as_json: bool):
+    report = {"valid": not errors, "errors": errors, "warnings": warnings, "counts": counts}
+    if as_json:
+        print(json.dumps(report, indent=2))
+    else:
+        state = "Valid" if not errors else "Validation failed"
+        print(
+            f"{state}: {counts['source_files']} source file(s), {counts['packages']} package(s), "
+            f"{counts['aliases']} alias(es), {counts['syncs']} sync(s), "
+            f"{counts['rules']} rule(s), {counts['schedules']} schedule(s)"
+        )
+        for message in errors:
+            print(f"ERROR: {message}")
+        for message in warnings:
+            print(f"WARNING: {message}")
+    if errors:
+        raise SystemExit(1)
+
+def _sync_policy(sync, prop: str) -> str:
+    if prop == "onoff":
+        return "all available members; unavailable members recover from the proxy"
+    if sync.kind == "shared":
+        return "active only while every member reports support"
+    if sync.kind == "all":
+        return "sent only to members that report support"
+    return "sent only to members that report support"
+
+def _print_explanation(all_ir, entry_paths, include_dependencies: bool, as_json: bool):
+    selected = [
+        (path, pkg, ir) for path, pkg, ir in all_ir
+        if include_dependencies or path.resolve() in entry_paths
+    ]
+    if as_json:
+        print(json.dumps([
+            {"path": str(path), "package": pkg, "ir": ir.to_dict()}
+            for path, pkg, ir in selected
+        ], indent=2))
+        return
+
+    for index, (path, pkg, ir) in enumerate(selected):
+        if index:
+            print()
+        print(f"Package {pkg}")
+        print(f"  Source: {path}")
+        if ir.aliases:
+            print("  Aliases:")
+            for name, entity in sorted(ir.aliases.items()):
+                print(f"    {name} = {entity}")
+        if ir.syncs:
+            print("  Syncs:")
+            for sync in ir.syncs:
+                props = [prop.name for prop in sync.properties]
+                print(f"    {sync.name} ({sync.kind})")
+                print(f"      Members: {', '.join(sync.members)}")
+                if sync.invert:
+                    print(f"      Inverted: {', '.join(sync.invert)}")
+                print(f"      Candidate properties: {', '.join(props) if props else 'none'}")
+                for prop in props:
+                    print(f"      {prop}: {_sync_policy(sync, prop)}")
+                if "onoff" in props:
+                    print("      Startup: restored proxies reconcile to available members")
+        if ir.rules:
+            print("  Rules:")
+            for rule in ir.rules:
+                details = [f"{len(rule.clauses)} behavior clause(s)"]
+                if rule.schedule_uses:
+                    details.append("schedules: " + ", ".join(rule.schedule_uses))
+                if rule.arm_when:
+                    details.append("armed")
+                print(f"    {rule.name}: {'; '.join(details)}")
+        schedule_names = sorted(set((ir.schedules or {})) | set((ir.schedules_windows or {})))
+        if schedule_names:
+            print("  Schedules:")
+            for name in schedule_names:
+                legacy = len((ir.schedules or {}).get(name, []))
+                windows = len((ir.schedules_windows or {}).get(name, []))
+                print(f"    {name}: {legacy} legacy clause(s), {windows} window(s)")
+        if ir.holidays:
+            print("  Holiday sets: " + ", ".join(sorted(ir.holidays)))
+        if not (ir.aliases or ir.syncs or ir.rules or schedule_names or ir.holidays):
+            print("  No generated behavior")
+
+def main(argv=None):
+    args = _parse_args(argv)
+    if args.command == "compile":
+        print("[hasslc] Using CLI file:", __file__)
 
     in_path = Path(args.input)
-    out_root = Path(args.out)
     module_root = Path(args.module_root).resolve() if args.module_root else None
 
     src_files = _scan_hassl_files(in_path)
@@ -224,7 +419,7 @@ def main():
         programs.append((p, prog, pkg_name))
 
     # auto-load any missing imports from --module_root
-    _ensure_imports_loaded(programs, module_root)
+    _ensure_imports_loaded(programs, module_root, verbose=args.command == "compile")
     
     # Pass 1: collect public exports across all programs
     GLOBAL_EXPORTS: Dict[Tuple[str,str,str], object] = {}
@@ -235,19 +430,33 @@ def main():
     sem_analyzer.GLOBAL_EXPORTS = GLOBAL_EXPORTS
 
     # Pass 2: analyze each program with global view
-    os.makedirs(out_root, exist_ok=True)
     all_ir = []
     for path, prog, pkg in programs:
-        print(f"[hasslc] Parsing {path}  (package: {pkg})")
-        print("[hasslc] AST:", json.dumps(prog.to_dict(), indent=2))
+        if args.command == "compile":
+            print(f"[hasslc] Parsing {path}  (package: {pkg})")
+            print("[hasslc] AST:", json.dumps(prog.to_dict(), indent=2))
         try:
             ir = analyze(prog)
         except (ValueError, KeyError) as exc:
             raise SystemExit(
                 f"[hasslc] ERROR in {path} (package: {pkg}): {exc}"
             ) from None
-        print("[hasslc] IR:", json.dumps(ir.to_dict(), indent=2))
+        if args.command == "compile":
+            print("[hasslc] IR:", json.dumps(ir.to_dict(), indent=2))
         all_ir.append((path, pkg, ir))
+
+    errors, warnings, counts = _validate_programs(programs, all_ir, entry_paths)
+    if args.command == "validate":
+        _print_validation(errors, warnings, counts, args.json)
+        return
+    if args.command == "explain":
+        if errors:
+            _print_validation(errors, warnings, counts, args.json)
+        _print_explanation(all_ir, entry_paths, args.include_dependencies, args.json)
+        return
+
+    out_root = Path(args.out)
+    os.makedirs(out_root, exist_ok=True)
 
     # Emit every namespaced fragment directly into the requested directory.
     # Home Assistant package include directories expect package YAML files at
