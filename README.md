@@ -2,7 +2,7 @@
 
 > **Home Assistant Simple Scripting Language**
 
-![Version](https://img.shields.io/badge/version-v0.7.0-blue)
+![Version](https://img.shields.io/badge/version-v0.7.1-blue)
 
 HASSL is a human-friendly domain-specific language (DSL) for building **loop-safe**, **deterministic**, and **composable** automations for [Home Assistant](https://www.home-assistant.io/).
 
@@ -28,16 +28,14 @@ It compiles lightweight `.hassl` scripts into fully functional YAML packages tha
 
 ---
 
-## ✨ What's new in v0.7.0
+## ✨ What's new in v0.7.1
 
-- Syncs inspect live Home Assistant capabilities before propagating attributes, so brightness-only lights never receive color commands.
-- `sync shared` enables an attribute only when every member supports it; `sync all` targets only capable members.
-- Recovery from `unknown` or `unavailable` restores proxy state without publishing a reconnecting device's stale state.
-- Sync groups reconcile restored proxy values after Home Assistant restarts, covering recovery transitions missed during startup.
-- Context-stamped writers block cross-property feedback loops while preserving latest-value behavior.
-- Holiday schedule windows can be limited to month, recurring date, or absolute date ranges.
+- Turning off a synced light now cancels pending brightness and color writers before propagating the off state, preventing a late `light.turn_on` from switching the group back on.
+- Light attribute changes emitted as part of an off transition are no longer republished.
+- Recovery and startup reconciliation skip turn-on-style attribute writes while the saved group state is off.
+- New `hasslc validate` and `hasslc explain` commands inspect source without generating YAML.
 
-See [the v0.7.0 release notes](./RELEASE_NOTES_0.7.0.md) for the complete list.
+See [the v0.7.1 release notes](./RELEASE_NOTES_0.7.1.md) for the complete list.
 
 ---
 
@@ -125,7 +123,7 @@ Together, they generate:
 ## 🏗 Installation
 
 ```bash
-pip install hassl==0.7.0
+pip install hassl==0.7.1
 ```
 
 Or install the current source checkout:
