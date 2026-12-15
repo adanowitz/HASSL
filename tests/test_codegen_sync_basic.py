@@ -160,7 +160,11 @@ def test_sync_recovery_reapplies_attributes_before_onoff(tmp_path: Path):
 
     scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
     writer = scripts["hassl_write_sync_front_lights_light_front_left_brightness_set"]
-    assert [step["data"]["entity_id"] for step in writer["sequence"][2:4]] == [
+    assert [
+        step["data"]["entity_id"]
+        for step in writer["sequence"]
+        if step.get("service") == "input_text.set_value"
+    ] == [
         "input_text.hassl_ctx_light_front_left",
         "input_text.hassl_ctx_light_front_left_brightness",
     ]
@@ -258,7 +262,9 @@ def test_shared_light_recovery_skips_missing_attributes_and_blocks_cross_propert
         "hassl_write_sync_den_sync_light_living_room_brightness_set"
     ]
     assert [
-        step["data"]["entity_id"] for step in brightness_writer["sequence"][2:4]
+        step["data"]["entity_id"]
+        for step in brightness_writer["sequence"]
+        if step.get("service") == "input_text.set_value"
     ] == [
         "input_text.hassl_ctx_light_living_room",
         "input_text.hassl_ctx_light_living_room_brightness",
@@ -286,7 +292,11 @@ def test_shared_light_capabilities_are_guarded_group_wide(tmp_path: Path):
         automation for automation in sync_data["automation"]
         if automation["alias"] == "HASSL sync den_sync upstream color_temp_kelvin"
     )
-    support = color_upstream["condition"][2]["value_template"]
+    support = next(
+        condition["value_template"]
+        for condition in color_upstream["condition"]
+        if "supported_color_modes" in condition.get("value_template", "")
+    )
     assert "light.living_room_den_cans" in support
     assert "light.den_fan_lights" in support
     assert "light.foyer" in support
@@ -297,7 +307,11 @@ def test_shared_light_capabilities_are_guarded_group_wide(tmp_path: Path):
         if automation["alias"] == "HASSL sync den_sync downstream color_temp_kelvin"
     )
     assert "light.living_room_den_cans" in color_downstream["condition"][0]["value_template"]
-    assert color_downstream["condition"][1]["state"] == "color_temp"
+    color_mode_condition = next(
+        condition for condition in color_downstream["condition"]
+        if condition.get("entity_id") == "input_text.hassl_den_sync_color_mode"
+    )
+    assert color_mode_condition["state"] == "color_temp"
 
     scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
     color_writer = scripts[
@@ -323,3 +337,73 @@ def test_all_sync_guards_each_member_individually(tmp_path: Path):
     guard = writer["sequence"][1]["value_template"]
     assert "light.dimmer" in guard
     assert "light.color" not in guard
+
+
+def test_light_off_transition_cannot_republish_brightness_and_turn_group_back_on(
+    tmp_path: Path,
+):
+    src = '''
+    sync shared [light.living_room_den_cans, light.den_fan_lights, light.foyer] as den_sync
+    '''
+    outdir = tmp_path / "out"
+    run_compile(src, outdir)
+
+    sync_data = yaml.safe_load((outdir / "sync_out_den_sync.yaml").read_text())
+    brightness_upstream = next(
+        automation for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync den_sync upstream brightness"
+    )
+    light_state_guard = next(
+        condition["value_template"]
+        for condition in brightness_upstream["condition"]
+        if "trigger.to_state.state == 'on'" in condition.get("value_template", "")
+    )
+    assert "light.foyer" in light_state_guard
+
+    brightness_downstream = next(
+        automation for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync den_sync downstream brightness"
+    )
+    assert {
+        "condition": "state",
+        "entity_id": "input_boolean.hassl_den_sync_onoff",
+        "state": "on",
+    } in brightness_downstream["condition"]
+
+    onoff_downstream = next(
+        automation for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync den_sync downstream onoff"
+    )
+    cancel_step = onoff_downstream["action"][0]["choose"][0]
+    assert cancel_step["conditions"] == [{
+        "condition": "state",
+        "entity_id": "input_boolean.hassl_den_sync_onoff",
+        "state": "off",
+    }]
+    cancelled = cancel_step["sequence"][0]["target"]["entity_id"]
+    assert "script.hassl_write_sync_den_sync_light_foyer_brightness_set" in cancelled
+    assert "script.hassl_write_sync_den_sync_light_foyer_onoff_set" not in cancelled
+
+    scripts = yaml.safe_load((outdir / "scripts_out.yaml").read_text())["script"]
+    foyer_brightness = scripts[
+        "hassl_write_sync_den_sync_light_foyer_brightness_set"
+    ]
+    proxy_guards = [
+        step for step in foyer_brightness["sequence"]
+        if step.get("entity_id") == "input_boolean.hassl_den_sync_onoff"
+    ]
+    assert len(proxy_guards) == 2
+    assert all(guard["state"] == "on" for guard in proxy_guards)
+
+    recovery = next(
+        automation for automation in sync_data["automation"]
+        if automation["alias"] == "HASSL sync den_sync recover"
+    )
+    foyer = recovery["action"][0]["choose"][2]
+    for attribute_step in foyer["sequence"][:-1]:
+        conditions = attribute_step["choose"][0]["conditions"]
+        assert {
+            "condition": "state",
+            "entity_id": "input_boolean.hassl_den_sync_onoff",
+            "state": "on",
+        } in conditions

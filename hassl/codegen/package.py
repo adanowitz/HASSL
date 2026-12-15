@@ -687,6 +687,12 @@ def emit_package(ir: IRProgram, outdir: str):
                 seq = [_available_condition(m)]
                 if prop != "onoff":
                     seq.append(_support_condition(s, prop, m))
+                    if dom == "light":
+                        seq.append({
+                            "condition": "state",
+                            "entity_id": _proxy_entity(s.name, "onoff"),
+                            "state": "on",
+                        })
                 seq.append({
                     "service": "input_text.set_value",
                     "data": {
@@ -734,6 +740,11 @@ def emit_package(ir: IRProgram, outdir: str):
                 elif prop == "hs_color":
                     # value is a JSON string; HA expects a list
                     seq.append({
+                        "condition": "state",
+                        "entity_id": _proxy_entity(s.name, "onoff"),
+                        "state": "on",
+                    })
+                    seq.append({
                         "service": "light.turn_on",
                         "target": {"entity_id": m},
                         "data": { "hs_color": "{{ value | from_json }}" }
@@ -742,6 +753,12 @@ def emit_package(ir: IRProgram, outdir: str):
                     svc = PROP_CONFIG.get(prop, {}).get("service", {})
                     service = svc.get("service", f"{dom}.turn_on")
                     data_key = svc.get("data_key", prop)
+                    if dom == "light":
+                        seq.append({
+                            "condition": "state",
+                            "entity_id": _proxy_entity(s.name, "onoff"),
+                            "state": "on",
+                        })
                     seq.append({
                         "service": service,
                         "target": {"entity_id": m},
@@ -816,6 +833,19 @@ def emit_package(ir: IRProgram, outdir: str):
                     "condition": "template",
                     "value_template": "{{ trigger.from_state.state not in ['unknown', 'unavailable'] }}",
                 })
+                light_members = [m for m in s.members if _domain(m) == "light"]
+                if light_members:
+                    # A light turning off commonly updates brightness/color
+                    # attributes in the same state event. Publishing those
+                    # attributes would call light.turn_on downstream and undo
+                    # the user's off command.
+                    conditions.append({
+                        "condition": "template",
+                        "value_template": (
+                            "{{ trigger.entity_id not in " + repr(light_members) +
+                            " or trigger.to_state.state == 'on' }}"
+                        ),
+                    })
                 conditions.append(_upstream_support_condition(s, prop))
                 if prop == "color_temp_kelvin":
                     conditions.append({
@@ -900,6 +930,7 @@ def emit_package(ir: IRProgram, outdir: str):
             for state in ("unknown", "unavailable")
         ]
         member_choices = []
+        onoff_proxy = _proxy_entity(s.name, "onoff")
         for m in s.members:
             sequence = []
             for prop in (p for p in props if p != "onoff"):
@@ -922,6 +953,15 @@ def emit_package(ir: IRProgram, outdir: str):
                         ),
                     },
                 ]
+                if _domain(m) == "light":
+                    # Attribute services use light.turn_on. If the group is
+                    # supposed to be off, applying them before the on/off
+                    # writer causes a visible off/on/off flicker.
+                    recovery_conditions.append({
+                        "condition": "state",
+                        "entity_id": onoff_proxy,
+                        "state": "on",
+                    })
                 if prop in ("color_temp_kelvin", "hs_color"):
                     expected_mode = "color_temp" if prop == "color_temp_kelvin" else "hs"
                     recovery_conditions.append({
@@ -936,7 +976,7 @@ def emit_package(ir: IRProgram, outdir: str):
                     }],
                 })
 
-            proxy_e = _proxy_entity(s.name, "onoff")
+            proxy_e = onoff_proxy
             writer = "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_onoff_set"
             sequence.append({
                 "choose": [{
@@ -996,6 +1036,29 @@ def emit_package(ir: IRProgram, outdir: str):
             if prop == "onoff":
                 trigger = [{"platform":"state","entity_id": f"input_boolean.hassl_{_safe(s.name)}_onoff"}]
                 actions = []
+                attribute_writers = [
+                    "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_{other.name}_set"
+                    for other in s.properties if other.name != "onoff"
+                    for m in s.members if _domain(m) == "light"
+                ]
+                if attribute_writers:
+                    # Stop light.turn_on attribute writers that may already be
+                    # running before propagating off. Without this, a late
+                    # brightness/color write can win the race and turn a light
+                    # back on after the group was switched off.
+                    actions.append({
+                        "choose": [{
+                            "conditions": [{
+                                "condition": "state",
+                                "entity_id": _proxy_entity(s.name, "onoff"),
+                                "state": "off",
+                            }],
+                            "sequence": [{
+                                "service": "script.turn_off",
+                                "target": {"entity_id": attribute_writers},
+                            }],
+                        }],
+                    })
                 for m in s.members:
                     actions.append({
                         "service": "script.%s" % f"hassl_write_sync_{_safe(s.name)}_{_safe(m)}_onoff_set",
@@ -1060,6 +1123,12 @@ def emit_package(ir: IRProgram, outdir: str):
                 }
                 if s.kind == "shared":
                     downstream["condition"] = [_support_condition(s, prop, s.members[0])]
+                if any(_domain(m) == "light" for m in s.members):
+                    downstream.setdefault("condition", []).append({
+                        "condition": "state",
+                        "entity_id": _proxy_entity(s.name, "onoff"),
+                        "state": "on",
+                    })
                 if prop in ("color_temp_kelvin", "hs_color"):
                     expected_mode = "color_temp" if prop == "color_temp_kelvin" else "hs"
                     downstream.setdefault("condition", []).append({
